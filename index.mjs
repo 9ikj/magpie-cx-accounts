@@ -9,22 +9,29 @@
 // Page side: the plugin ships a page (magpie.page → page/index.html). The page
 // is a small form: fill in the backend URL + distribution token + how many to
 // pull, press 拉取账号. It talks to a local HTTP service this module runs
-// (magpie.page.service, port 3478) which does the pull and registers the
-// accounts with magpie — so the page never needs the network or CORS.
+// (magpie.page.service) which does the pull and registers the accounts.
 //
-// Configuration (environment variables or magpie provider options), for the
-// background sync only; the page sets these at runtime too:
-//   CX_BACKEND_URL  e.g. http://127.0.0.1:8787
-//   CX_TOKEN        the distribution token secret
-//   CX_WANT         accounts to pull each sync (0 = backend cap)
-//   CX_SYNC_MS      background sync interval ms (default 60000; 0 disables)
+// Local cap: the number of accounts this plugin keeps in magpie never exceeds
+// the token's max_accounts. It is enforced twice:
+//   - the backend assigns at most max_accounts per token (atomically), and
+//   - this plugin keeps a persisted ledger of the accounts it registered and
+//     stops at max_accounts (so a backend reset or a second run can't push the
+//     local count over the limit).
+//
+// Configuration (env or magpie provider options), for the background sync:
+//   CX_BACKEND_URL, CX_TOKEN, CX_WANT, CX_SYNC_MS (default 60000)
+//   CX_STATE_FILE  ledger path (default ~/.magpie-cx-accounts.json)
 
 import http from "node:http";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import crypto from "node:crypto";
 
 const CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann";
 const CODEX_BASE = "https://chatgpt.com/backend-api/codex";
 const USAGE_URL = "https://chatgpt.com/backend-api/wham/usage";
-const PAGE_SERVICE_PORT = 38471; // unique-ish; overridable via the plugin option "port"
+const PAGE_SERVICE_PORT = 38471; // overridable via the plugin option "port"
 
 const MODELS = {
   "gpt-6.3-astra": { name: "GPT-6.3 Astra", limit: { context: 400000, output: 128000 } },
@@ -41,9 +48,12 @@ function cfgOpt(magpie, key, envKey, dflt) {
   return e !== undefined && e !== "" ? e : dflt;
 }
 
+const shortHash = (s) => crypto.createHash("sha1").update(String(s)).digest("hex").slice(0, 8);
+
 export const CxAccountsPlugin = async ({ client, magpie }, pluginOptions = {}) => {
   const pagePort = Number(pluginOptions?.port) || PAGE_SERVICE_PORT;
-  // Runtime settings; the page updates these when it pulls.
+  const stateFile = process.env.CX_STATE_FILE || path.join(os.homedir(), ".magpie-cx-accounts.json");
+
   const runtime = {
     backend: cfgOpt(magpie, "backend", "CX_BACKEND_URL", ""),
     token: cfgOpt(magpie, "token", "CX_TOKEN", ""),
@@ -56,6 +66,27 @@ export const CxAccountsPlugin = async ({ client, magpie }, pluginOptions = {}) =
 
   function log(level, msg) {
     try { magpie?.log?.(level, msg); } catch {}
+  }
+
+  // ---- persisted ledger of accounts this plugin keeps in magpie ----
+  let ledger = { accounts: [] };
+  try {
+    const j = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    if (j && Array.isArray(j.accounts)) ledger.accounts = j.accounts.filter((e) => e && e.key && e.email);
+  } catch {}
+  function saveState() {
+    try {
+      const tmp = stateFile + ".tmp";
+      fs.writeFileSync(tmp, JSON.stringify(ledger, null, 0));
+      fs.renameSync(tmp, stateFile);
+    } catch (e) {
+      log("error", `cx state save: ${e?.message || e}`);
+    }
+  }
+  // Account keys: the first keeps the provider id itself ("cx"), the rest get
+  // "cx#<hash>" — the same scheme magpie uses for a provider's extra accounts.
+  function keyForEmail(email, isFirst) {
+    return isFirst ? "cx" : "cx#" + shortHash(email);
   }
 
   async function backendPull(backend, token, want) {
@@ -74,17 +105,37 @@ export const CxAccountsPlugin = async ({ client, magpie }, pluginOptions = {}) =
     return data.accounts || [];
   }
 
-  async function register(accounts) {
+  async function backendMe(backend, token) {
+    const base = String(backend || "").replace(/\/+$/, "");
+    const res = await fetch(base + "/api/plugin/me", { headers: { "x-cx-token": token } });
+    const text = await res.text();
+    let j = {};
+    try { j = text ? JSON.parse(text) : {}; } catch {}
+    if (!res.ok) throw new Error(`后台 /me ${res.status}: ${j.error || text}`);
+    return j;
+  }
+
+  // Register accounts, never letting the ledger grow past `max`.
+  async function register(accounts, max) {
+    const registered = [];
     for (const a of accounts) {
+      const email = String(a.email || "").toLowerCase();
+      if (!email) continue;
+      let entry = ledger.accounts.find((e) => e.email === email);
+      if (!entry) {
+        if (ledger.accounts.length >= max) break; // hard ceiling
+        entry = { key: keyForEmail(email, ledger.accounts.length === 0), email };
+        ledger.accounts.push(entry);
+      }
       const expires = Date.parse(a.expires_at) || Date.now() + 3600 * 1000;
       await client.auth.set({
-        path: { id: "cx" },
+        path: { id: entry.key },
         body: {
           type: "oauth",
           access: a.access_token,
           refresh: a.refresh_token,
           expires,
-          accountId: a.email,
+          accountId: email,
           id_token: a.id_token,
           cx_id: a.id,
           account_id: a.account_id,
@@ -92,20 +143,55 @@ export const CxAccountsPlugin = async ({ client, magpie }, pluginOptions = {}) =
           proxy: a.proxy_url || "",
         },
       });
+      registered.push({ email, key: entry.key });
+    }
+    saveState();
+    return registered;
+  }
+
+  // One pull at a time, and capped at max_accounts - ledger.size.
+  let locked = false;
+  const waiters = [];
+  async function withLock(fn) {
+    while (locked) await new Promise((r) => waiters.push(r));
+    locked = true;
+    try {
+      return await fn();
+    } finally {
+      locked = false;
+      const w = waiters.shift();
+      if (w) w();
     }
   }
 
-  // Pull and register; returns the raw handoffs.
   async function pullAndRegister(backend, token, want) {
-    const accounts = await backendPull(backend, token, want);
-    await register(accounts);
-    return accounts;
+    return withLock(async () => {
+      const me = await backendMe(backend, token);
+      const max = Number(me?.token?.max_accounts) || 0;
+      const local = ledger.accounts.length;
+      const allowed = Math.max(0, max - local);
+      if (max <= 0 || allowed <= 0) {
+        return { accounts: [], count: 0, max, local, capped: true };
+      }
+      const n = want > 0 ? Math.min(want, allowed) : allowed;
+      const accounts = await backendPull(backend, token, n);
+      await register(accounts, max);
+      const out = accounts.map((a) => ({
+        email: a.email,
+        plan: a.plan_type,
+        quota_5h: a.quota_5h_used,
+        quota_7d: a.quota_7d_used,
+        account_id: a.account_id,
+      }));
+      return { accounts: out, count: out.length, max, local: ledger.accounts.length, capped: ledger.accounts.length >= max };
+    });
   }
 
   async function sync() {
     if (!runtime.backend || !runtime.token) return;
     try {
-      await pullAndRegister(runtime.backend, runtime.token, runtime.want);
+      const r = await pullAndRegister(runtime.backend, runtime.token, runtime.want);
+      if (r.capped) log("info", `cx: 本地上限 ${r.local}/${r.max}`);
     } catch (e) {
       log("error", `cx sync: ${e?.message || e}`);
     }
@@ -123,7 +209,7 @@ export const CxAccountsPlugin = async ({ client, magpie }, pluginOptions = {}) =
     } catch {}
   }
 
-  // ---- local page service (magpie.page.service, port 3478) ----
+  // ---- local page service (magpie.page.service) ----
   const server = http.createServer((req, res) => {
     res.setHeader("access-control-allow-origin", "*");
     res.setHeader("access-control-allow-headers", "content-type");
@@ -131,7 +217,7 @@ export const CxAccountsPlugin = async ({ client, magpie }, pluginOptions = {}) =
     if (req.method === "OPTIONS") { res.writeHead(204); res.end(); return; }
     if (req.method === "GET" && (req.url === "/" || req.url === "/health")) {
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ ok: true }));
+      res.end(JSON.stringify({ ok: true, local: ledger.accounts.length }));
       return;
     }
     if (req.method === "POST" && req.url.startsWith("/pull")) {
@@ -146,17 +232,8 @@ export const CxAccountsPlugin = async ({ client, magpie }, pluginOptions = {}) =
           const want = parseInt(j.want, 10) || 0;
           if (!backend || !token) return json(400, { error: "缺少后端地址或分发令牌" });
           runtime.backend = backend; runtime.token = token; runtime.want = want;
-          const accounts = await pullAndRegister(backend, token, want);
-          return json(200, {
-            count: accounts.length,
-            accounts: accounts.map((a) => ({
-              email: a.email,
-              plan: a.plan_type,
-              quota_5h: a.quota_5h_used,
-              quota_7d: a.quota_7d_used,
-              account_id: a.account_id,
-            })),
-          });
+          const r = await pullAndRegister(backend, token, want);
+          return json(200, r);
         } catch (e) {
           return json(500, { error: String(e?.message || e) });
         }

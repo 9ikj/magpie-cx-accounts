@@ -78,7 +78,11 @@
       });
       const j = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(j.error || "HTTP " + res.status);
-      setStatus(`已拉取 ${j.count} 个账号，已加入 magpie 账号池`, "ok");
+      if (j.capped && (j.count || 0) === 0) {
+        setStatus(`已达本地上限：${j.local ?? "?"} / ${j.max ?? "?"}，无法继续拉取`, "err");
+      } else {
+        setStatus(`已拉取 ${j.count} 个账号（本地 ${j.local}/${j.max}）`, "ok");
+      }
       render(j.accounts || []);
     } catch (err) {
       setStatus("拉取失败：" + (err?.message || err), "err");
