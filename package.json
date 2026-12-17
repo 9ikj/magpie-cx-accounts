@@ -1,0 +1,33 @@
+{
+  "name": "magpie-cx-accounts",
+  "version": "0.1.0",
+  "description": "Pull Codex accounts from a cx-manager backend and rotate them in magpie; report degraded / invalid accounts back.",
+  "type": "module",
+  "main": "./index.mjs",
+  "bin": {
+    "cx-pull": "./bin/cx-pull.mjs"
+  },
+  "files": [
+    "index.mjs",
+    "bin/",
+    "README.md"
+  ],
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "magpie-plugin",
+    "codex",
+    "cx-manager"
+  ],
+  "license": "MIT",
+  "magpie": {
+    "name": "CX 账号池",
+    "summary": {
+      "en": "Pull Codex accounts from a cx-manager backend, rotate them automatically, and report degraded / invalid accounts back.",
+      "zh": "从 cx-manager 后台拉取 Codex 账号，自动轮换，并把降智 / 失效账号回报后台。"
+    },
+    "providers": [
+      "cx"
+    ]
+  }
+}
