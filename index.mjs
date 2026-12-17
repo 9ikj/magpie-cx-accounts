@@ -27,11 +27,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
+import { fileURLToPath } from "node:url";
 
 const CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann";
 const CODEX_BASE = "https://chatgpt.com/backend-api/codex";
 const USAGE_URL = "https://chatgpt.com/backend-api/wham/usage";
 const PAGE_SERVICE_PORT = 38471; // overridable via the plugin option "port"
+
+const PAGE_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "page");
+const APP_HTML_PATH = path.join(PAGE_DIR, "app.html");
 
 const MODELS = {
   "gpt-6.3-astra": { name: "GPT-6.3 Astra", limit: { context: 400000, output: 128000 } },
@@ -215,7 +219,18 @@ export const CxAccountsPlugin = async ({ client, magpie }, pluginOptions = {}) =
     res.setHeader("access-control-allow-headers", "content-type");
     res.setHeader("access-control-allow-methods", "GET,POST,OPTIONS");
     if (req.method === "OPTIONS") { res.writeHead(204); res.end(); return; }
-    if (req.method === "GET" && (req.url === "/" || req.url === "/health")) {
+    if (req.method === "GET" && (req.url === "/" || req.url === "/index.html" || req.url === "/app.html")) {
+      try {
+        const html = fs.readFileSync(APP_HTML_PATH, "utf8");
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+        res.end(html);
+      } catch (e) {
+        res.writeHead(500, { "content-type": "text/plain; charset=utf-8" });
+        res.end("app.html missing: " + (e?.message || e));
+      }
+      return;
+    }
+    if (req.method === "GET" && req.url === "/health") {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ ok: true, local: ledger.accounts.length }));
       return;
