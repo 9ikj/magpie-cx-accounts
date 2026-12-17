@@ -54,22 +54,42 @@ try { PLUGIN_VERSION = String(JSON.parse(fs.readFileSync(PKG_PATH, "utf8")).vers
 // Codex /models catalog can't be reached. The real, per-account list is
 // fetched live in the `provider.models` hook below — this never overrides it.
 const FALLBACK_MODELS = {
-  "gpt-6.2-sol": { name: "GPT-6.2 Sol", limit: { context: 272000, output: 128000 } },
+  "gpt-6.2-sol": { name: "GPT-6.2 Sol", limit: { context: 272000 } },
 };
 
+// The Codex client the plugin makes itself out to be, as magpie's built-in
+// ChatGPT subscription does: the backend gates its newest models on the
+// User-Agent and `version` naming a Codex client new enough for them (and
+// /codex/models lists only what that client gets). The newest of the plugin
+// option/env, the local Codex CLI's last ask and this floor wins.
+const CLIENT_VERSION_DEFAULT = "0.177.0";
+
+function versionNum(v) { return String(v || "").split(".").map((n) => parseInt(n, 10) || 0); }
+function newerVersion(a, b) {
+  if (!a) return String(b || "");
+  if (!b) return String(a);
+  const pa = versionNum(a), pb = versionNum(b);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const x = pa[i] || 0, y = pb[i] || 0;
+    if (x !== y) return x > y ? String(a) : String(b);
+  }
+  return String(a);
+}
+
 // catalogToModels maps the Codex backend's /models catalog (its ModelInfo
-// entries, as codex-rs defines them) to OpenCode Model objects keyed by id.
-// Hidden (visibility != "list") and non-API models are left out. Pure, so it
-// can be unit-tested via _internal.
+// entries, as codex-rs and magpie's own codex_models.go parse them) to
+// OpenCode Model objects keyed by id, in the backend's priority order.
+// Hidden models (visibility "hide") are left out, as the official
+// implementation does; the backend already leaves out models the account's
+// plan lacks. Pure, so it can be unit-tested via _internal.
 function catalogToModels(j) {
   const catalog = Array.isArray(j?.models) ? j.models : [];
+  const sorted = catalog.slice().sort((a, b) => (Number(a?.priority) || 100) - (Number(b?.priority) || 100));
   const out = {};
-  for (const m of catalog) {
+  for (const m of sorted) {
     const id = String(m?.slug || "").trim();
     if (!id) continue;
-    // visibility: "list" | "hide" | "none" — keep only what the picker shows
-    if (String(m?.visibility ?? "list").toLowerCase() !== "list") continue;
-    if (m?.supported_in_api === false) continue;
+    if (String(m?.visibility ?? "").toLowerCase() === "hide") continue;
     const context = Number(m?.context_window ?? m?.max_context_window) || 0;
     const levels = Array.isArray(m?.supported_reasoning_levels) ? m.supported_reasoning_levels : [];
     const variants = {};
@@ -86,10 +106,7 @@ function catalogToModels(j) {
       tool_call: true,
       modalities: { input },
     };
-    if (context > 0) {
-      // The catalog reports no output limit; 128k is the Codex family default.
-      model.limit = { context, output: 128000 };
-    }
+    if (context > 0) model.limit = { context };
     if (Object.keys(variants).length > 0) model.variants = variants;
     const tiers = (Array.isArray(m?.service_tiers) ? m.service_tiers : [])
       .map((t) => t?.id)
@@ -103,7 +120,7 @@ function catalogToModels(j) {
 
 // _internal holds what the unit tests need; the host runs only exported
 // functions (and {server} objects), so a plain object export is safe.
-export const _internal = { catalogToModels };
+export const _internal = { catalogToModels, newerVersion, jwtExpMs };
 
 // cfgOpt reads a string option the way the plugin host hands it to us:
 // first the plugin's own options in plugins.json (the plugin function's
@@ -126,6 +143,17 @@ function fetchVia(url, init, proxy) {
     try { return fetch(url, { ...init, proxy }); } catch {}
   }
   return fetch(url, init);
+}
+
+// jwtExpMs is the exp claim of a JWT, in ms, 0 when it has none: the token
+// endpoint doesn't always say expires_in, and codex-rs takes the expiry
+// from the access token itself.
+function jwtExpMs(token) {
+  try {
+    const p = JSON.parse(Buffer.from(String(token).split(".")[1], "base64url").toString());
+    const n = Number(p?.exp) * 1000;
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  } catch { return 0; }
 }
 
 // A 401 that only names a model isn't the sign-in's fault (magpie reads such
@@ -166,6 +194,29 @@ export const CxAccountsPlugin = async ({ client, magpie, directory }, pluginOpti
     const n = parseInt(cfgOpt(pluginOptions, "syncMs", "CX_SYNC_MS", "60000"), 10);
     return Number.isFinite(n) ? n : 60000;
   };
+
+  // ---- Codex client identity (magpie's built-in ChatGPT subscription) ----
+  // The backend serves Codex clients and gates its newest models on a
+  // User-Agent and `version` naming one; without them /responses answers 404
+  // "Model not found" for a model its own /models lists (official magpie's
+  // codex_request.go says so). The version is the newest of the plugin
+  // option/env, what the local Codex CLI last asked with, and the floor.
+  const codexVer = (() => {
+    let v = cfgOpt(pluginOptions, "clientVersion", "CX_CLIENT_VERSION", "") || CLIENT_VERSION_DEFAULT;
+    try {
+      const c = JSON.parse(fs.readFileSync(path.join(os.homedir(), ".codex", "models_cache.json"), "utf8"));
+      if (typeof c?.client_version === "string" && c.client_version) v = newerVersion(v, c.client_version);
+    } catch {}
+    return v;
+  })();
+  const codexUA = (() => {
+    const osName = process.platform === "win32" ? "Windows" : process.platform === "darwin" ? "Mac OS" : "Linux";
+    const arch = process.arch === "x64" ? "x86_64" : process.arch === "arm64" ? "arm64" : process.arch;
+    const term = process.platform === "win32" ? "WindowsTerminal" : process.platform === "darwin" ? "Apple_Terminal/455" : "xterm-256color";
+    return `codex_cli_rs/${codexVer} (${osName}; ${arch}) ${term}`;
+  })();
+  // What every request Codex makes carries (codexClientHeaders).
+  const clientHeaders = { originator: "codex_cli_rs", "user-agent": codexUA };
 
   // Logging goes through client.app.log, the API the host documents; anything
   // printed to the console is turned into a host log line anyway.
@@ -549,14 +600,12 @@ export const CxAccountsPlugin = async ({ client, magpie, directory }, pluginOpti
       async models(provider, { auth } = {}) {
         if (!auth?.access) return provider.models;
         try {
-          const headers = {
-            authorization: "Bearer " + auth.access,
-            originator: "codex_cli_rs",
-            "openai-beta": "responses=experimental",
-            accept: "application/json",
-          };
+          // Asked as magpie's built-in ChatGPT subscription asks: the
+          // client_version query is what the backend lists newer models to.
+          const headers = { authorization: "Bearer " + auth.access, ...clientHeaders, accept: "application/json" };
           if (auth.account_id) headers["chatgpt-account-id"] = auth.account_id;
-          const res = await fetchVia(MODELS_URL, { headers }, auth.proxy || runtime.proxy);
+          const url = `${MODELS_URL}?client_version=${encodeURIComponent(codexVer)}`;
+          const res = await fetchVia(url, { headers }, auth.proxy || runtime.proxy);
           if (res.status === 401 || res.status === 403) {
             await report(auth, "invalid", `models ${res.status}：令牌失效`);
             await dropAccount(auth);
@@ -615,10 +664,13 @@ export const CxAccountsPlugin = async ({ client, magpie, directory }, pluginOpti
 
       async refresh(auth) {
         if (!auth?.refresh) throw new Error("cx account has no refresh token");
+        // As codex-rs asks it (official magpie's codexRefresh): a JSON body
+        // with client_id, grant_type, refresh_token and refresh_reason, no
+        // scope, and Codex's originator and User-Agent.
         const res = await fetchVia("https://auth.openai.com/oauth/token", {
           method: "POST",
-          headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
-          body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: auth.refresh, client_id: CLIENT_ID }),
+          headers: { "content-type": "application/json", accept: "application/json", ...clientHeaders },
+          body: JSON.stringify({ client_id: CLIENT_ID, grant_type: "refresh_token", refresh_token: auth.refresh, refresh_reason: "scheduled" }),
         }, auth.proxy || runtime.proxy);
         if (res.status === 400 || res.status === 401) {
           await report(auth, "invalid", "refresh 被拒绝，需要重新登录");
@@ -635,7 +687,7 @@ export const CxAccountsPlugin = async ({ client, magpie, directory }, pluginOpti
           accountId = c.chatgpt_account_id || accountId;
           plan = c.chatgpt_plan_type || plan;
         } catch {}
-        const expires = Date.now() + (Number(tok.expires_in) || 3600) * 1000;
+        const expires = jwtExpMs(tok.access_token) || Date.now() + (Number(tok.expires_in) || 3600) * 1000;
         // The backend stops refreshing a distributed account (this plugin is
         // its refresh owner now), so hand the renewed credentials back.
         void backendCredentials(auth, {
@@ -652,7 +704,20 @@ export const CxAccountsPlugin = async ({ client, magpie, directory }, pluginOpti
           const headers = new Headers(init?.headers || {});
           headers.set("authorization", "Bearer " + a.access);
           if (a.account_id) headers.set("chatgpt-account-id", a.account_id);
-          headers.set("originator", "codex_cli_rs");
+          // Signed the way Codex CLI signs its turns (official codexSign):
+          // the backend gates its newest models on this client identity.
+          headers.set("originator", clientHeaders.originator);
+          headers.set("user-agent", clientHeaders["user-agent"]);
+          headers.set("version", codexVer);
+          if (!headers.has("openai-beta")) headers.set("openai-beta", "responses=experimental");
+          if (!headers.has("accept")) headers.set("accept", "text/event-stream");
+          // session-id/thread-id from the turn's prompt_cache_key, as the
+          // official sessionHeaders does, so a conversation keeps its cache.
+          try {
+            const body = typeof init?.body === "string" ? init.body : "";
+            const m = body && /"prompt_cache_key"\s*:\s*"([^"]{1,200})"/.exec(body);
+            if (m) { headers.set("session-id", m[1]); headers.set("thread-id", m[1]); }
+          } catch {}
           const res = await fetchVia(url, { ...init, headers }, a.proxy || runtime.proxy);
           if (res.status === 401) {
             if (!(await isModelOnly401(res))) {
@@ -671,7 +736,7 @@ export const CxAccountsPlugin = async ({ client, magpie, directory }, pluginOpti
         const a = await getAuth();
         try {
           const res = await fetchVia(USAGE_URL, {
-            headers: { authorization: "Bearer " + a.access, "chatgpt-account-id": a.account_id || "", accept: "application/json" },
+            headers: { authorization: "Bearer " + a.access, "chatgpt-account-id": a.account_id || "", accept: "application/json", ...clientHeaders },
           }, a.proxy || runtime.proxy);
           if (res.status === 401) {
             await report(a, "invalid", "usage 401：令牌失效");
@@ -682,13 +747,31 @@ export const CxAccountsPlugin = async ({ client, magpie, directory }, pluginOpti
           const j = await res.json();
           const rl = j.rate_limit || {};
           const windows = [];
-          const push = (w, name) => {
+          // Window names come from the span, as the official subscription
+          // does (quotaDurationName): "5 hours" / "7 days" / "Allowance".
+          const nameFor = (sec) => (sec > 0 && sec % 86400 === 0 ? `${sec / 86400} days` : sec > 0 && sec % 3600 === 0 ? `${sec / 3600} hours` : "Allowance");
+          const push = (w) => {
             if (!w) return;
-            windows.push({ name, used: typeof w.used_percent === "number" ? w.used_percent : undefined, resetsAt: w.reset_at ? (w.reset_at < 1e11 ? w.reset_at * 1000 : w.reset_at) : undefined, span: w.limit_window_seconds || undefined });
+            const span = Number(w.limit_window_seconds) || 0;
+            const resetAfter = Number(w.reset_after_seconds) || 0;
+            const resetsAt = w.reset_at
+              ? (w.reset_at < 1e11 ? w.reset_at * 1000 : w.reset_at)
+              : (resetAfter > 0 ? Date.now() + resetAfter * 1000 : undefined);
+            windows.push({ name: nameFor(span), used: typeof w.used_percent === "number" ? w.used_percent : undefined, resetsAt, span: span || undefined });
           };
-          push(rl.primary_window, "5H");
-          push(rl.secondary_window, "7D");
-          return { plan: j.plan_type || a.plan || "", user: a.accountId, windows };
+          push(rl.primary_window);
+          push(rl.secondary_window);
+          const out = { plan: j.plan_type || a.plan || "", user: a.accountId, windows };
+          // Credits the plan goes on with past its allowance, as the
+          // official reader exposes them; and banked reset credits.
+          const c = j.credits;
+          if (c && c.has_credits && !c.unlimited) {
+            const n = Number(String(c.balance ?? "").trim());
+            if (Number.isFinite(n) && n > 0) out.balance = `${Math.round(n * 100) / 100} credits`;
+          }
+          const rc = Number(j.rate_limit_reset_credits?.available_count);
+          if (Number.isFinite(rc) && rc > 0) out.resets = { count: rc };
+          return out;
         } catch (e) {
           return { plan: a.plan || "", error: String(e?.message || e) };
         }

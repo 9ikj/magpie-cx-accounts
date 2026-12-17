@@ -11,7 +11,8 @@
 - **不再重复分配**：后台按 `token` 记录「谁在用哪个号」，已分配的号不会再发给别的 token；插件按 `max_accounts` 上限持有。
 - **自动标记与补号**：请求 401/403（仅提到模型的 401 除外）、刷新被拒、额度读取 401 时，自动向后台 `report` 该号「失效」；后台随即释放该号的分配额度，插件也把它从本地移除，下一次同步自动补一个可用账号，不会卡在死号上。
 - **续期职责与凭据回传**：账号分发后，后台不再刷新它的 token（配额刷新也会跳过已分发账号），续期由本插件在 magpie 里完成（`auth.refresh`）；每次续期成功后，插件会把轮换出的新 access/refresh token 回传后台（`POST /api/plugin/credentials`），保证释放、再分发时凭据仍然有效。
-- **额度回显**：把 5H / 7D 额度上报 magpie 的用量页。
+- **额度回显**：把 5H / 7D 额度上报 magpie 的用量页（窗口名按跨度生成，与官方订阅一致），并回报积分余额与可用重置次数。
+- **按官方 ChatGPT 订阅的方式签名**：模型清单带 `client_version`、请求带 `version` 与 `User-Agent: codex_cli_rs/<版本>`（后端据此解锁最新模型）、会话头取自 `prompt_cache_key`、续期按 codex-rs 的 JSON 格式（`refresh_reason`）提交。客户端版本取「插件配置 / 本机 Codex 的 `models_cache.json` / 内置下限」三者的最新值。
 
 ## 插件页面（GUI：填写信息拉取）
 
@@ -56,6 +57,7 @@ magpie plugin options magpie-cx-accounts '{"backend": "http://127.0.0.1:8787", "
 | `want` / `CX_WANT` | 每次同步拉取数量，0=按后台剩余容量（默认 0） |
 | `syncMs` / `CX_SYNC_MS` | 后台同步间隔毫秒（默认 60000，0 关闭） |
 | `proxy` / `CX_PROXY` | 访问 OpenAI（刷新 token / 对话 / 额度 / 模型目录）的默认代理，如 `http://127.0.0.1:7890`；账号自带 `proxy_url` 时优先用账号的。仅在 magpie 的 Bun 插件宿主下生效 |
+| `clientVersion` / `CX_CLIENT_VERSION` | 对后端自称的 Codex 客户端版本（默认取本机 `~/.codex/models_cache.json` 与内置下限的较新者）；最新模型要靠它解锁，一般无需设置 |
 
 也可以不预先配置：在 magpie 里对 `cx` 供应商点登录（「从 CX 后台同步」），magpie 会依次询问后端地址、分发令牌和拉取数量，然后自动同步。插件页面（「CX 账号池」）里填的信息保存在本地，与这里的配置等价。
 
