@@ -75,6 +75,7 @@
       <form id="form" class="card">
         <label class="field"><span>后端地址</span><input id="backend" type="url" placeholder="http://127.0.0.1:8787" autocomplete="off" /></label>
         <label class="field"><span>分发令牌</span><input id="token" type="text" placeholder="cx_..." autocomplete="off" /></label>
+        <label class="field"><span>默认代理（可选）</span><input id="proxy" type="text" placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:1080" autocomplete="off" /><span class="hint">账号自带代理时优先用账号的；此处用于插件访问 OpenAI 的默认出口（需 Bun，支持 http(s) 代理）。</span></label>
         <div class="row2">
           <label class="field"><span>拉取数量</span><input id="want" type="number" min="0" value="0" /></label>
           <div class="field"><span>&nbsp;</span><span class="hint">0 = 按后台剩余容量（不超过令牌上限）</span></div>
@@ -83,7 +84,7 @@
       </form>
 
       <section id="result" class="result"></section>
-      <div class="foot">CX 账号池 · v0.2.3 · 本地服务 <span id="svc"></span></div>
+      <div class="foot">CX 账号池 · v0.2.4 · 本地服务 <span id="svc"></span></div>
     </main>
 
     <script>
@@ -98,7 +99,7 @@
         try { localStorage.setItem("cx-theme", next); } catch {}
       };
 
-      const backendEl = $("#backend"), tokenEl = $("#token"), wantEl = $("#want");
+      const backendEl = $("#backend"), tokenEl = $("#token"), wantEl = $("#want"), proxyEl = $("#proxy");
       const btn = $("#pull"), statusEl = $("#status"), resultEl = $("#result");
       try { $("#svc").textContent = location.origin; } catch {}
 
@@ -108,6 +109,7 @@
         if (saved.backend) backendEl.value = saved.backend;
         if (saved.token) tokenEl.value = saved.token;
         if (saved.want != null) wantEl.value = saved.want;
+        if (saved.proxy) proxyEl.value = saved.proxy;
       } catch {}
 
       const bar = (used) => {
@@ -128,12 +130,13 @@
       $("#form").addEventListener("submit", async (e) => {
         e.preventDefault();
         const backend = backendEl.value.trim(), token = tokenEl.value.trim(), want = parseInt(wantEl.value, 10) || 0;
+        const proxy = proxyEl ? proxyEl.value.trim() : "";
         if (!backend || !token) { setStatus("请填写后端地址和分发令牌", "err"); return; }
-        try { localStorage.setItem("cx-form", JSON.stringify({ backend, token, want })); } catch {}
+        try { localStorage.setItem("cx-form", JSON.stringify({ backend, token, want, proxy })); } catch {}
         btn.disabled = true; setStatus("拉取中…", ""); resultEl.innerHTML = "";
         try {
           // served by the plugin's own service, so this is same-origin (relative)
-          const res = await fetch("pull", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ backend, token, want }) });
+          const res = await fetch("pull", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ backend, token, want, proxy }) });
           const j = await res.json().catch(() => ({}));
           if (!res.ok) throw new Error(j.error || "HTTP " + res.status);
           if (j.capped && (j.count || 0) === 0) setStatus(`已达本地上限：${j.local ?? "?"} / ${j.max ?? "?"}，无法继续拉取`, "err");

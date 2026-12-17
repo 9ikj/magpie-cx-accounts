@@ -54,6 +54,15 @@ function cfgOpt(magpie, key, envKey, dflt) {
 
 const shortHash = (s) => crypto.createHash("sha1").update(String(s)).digest("hex").slice(0, 8);
 
+// fetchVia applies a proxy when running under Bun (magpie's plugin host), whose
+// fetch takes a `proxy` option; under plain Node it falls back to a direct fetch.
+function fetchVia(url, init, proxy) {
+  if (proxy && typeof Bun !== "undefined") {
+    try { return fetch(url, { ...init, proxy }); } catch {}
+  }
+  return fetch(url, init);
+}
+
 export const CxAccountsPlugin = async ({ client, magpie }, pluginOptions = {}) => {
   const pagePort = Number(pluginOptions?.port) || PAGE_SERVICE_PORT;
   const stateFile = process.env.CX_STATE_FILE || path.join(os.homedir(), ".magpie-cx-accounts.json");
@@ -62,6 +71,7 @@ export const CxAccountsPlugin = async ({ client, magpie }, pluginOptions = {}) =
     backend: cfgOpt(magpie, "backend", "CX_BACKEND_URL", ""),
     token: cfgOpt(magpie, "token", "CX_TOKEN", ""),
     want: parseInt(cfgOpt(magpie, "want", "CX_WANT", "0"), 10) || 0,
+    proxy: cfgOpt(magpie, "proxy", "CX_PROXY", ""),
   };
   const syncMs = () => {
     const n = parseInt(cfgOpt(magpie, "syncMs", "CX_SYNC_MS", "60000"), 10);
@@ -77,11 +87,12 @@ export const CxAccountsPlugin = async ({ client, magpie }, pluginOptions = {}) =
   try {
     const j = JSON.parse(fs.readFileSync(stateFile, "utf8"));
     if (j && Array.isArray(j.accounts)) ledger.accounts = j.accounts.filter((e) => e && e.key && e.email);
+    if (j && typeof j.proxy === "string" && !runtime.proxy) runtime.proxy = j.proxy;
   } catch {}
   function saveState() {
     try {
       const tmp = stateFile + ".tmp";
-      fs.writeFileSync(tmp, JSON.stringify(ledger, null, 0));
+      fs.writeFileSync(tmp, JSON.stringify({ accounts: ledger.accounts, proxy: runtime.proxy || "" }, null, 0));
       fs.renameSync(tmp, stateFile);
     } catch (e) {
       log("error", `cx state save: ${e?.message || e}`);
@@ -247,6 +258,8 @@ export const CxAccountsPlugin = async ({ client, magpie }, pluginOptions = {}) =
           const want = parseInt(j.want, 10) || 0;
           if (!backend || !token) return json(400, { error: "缺少后端地址或分发令牌" });
           runtime.backend = backend; runtime.token = token; runtime.want = want;
+          runtime.proxy = String(j.proxy ?? runtime.proxy ?? "").trim();
+          saveState();
           const r = await pullAndRegister(backend, token, want);
           return json(200, r);
         } catch (e) {
@@ -306,11 +319,11 @@ export const CxAccountsPlugin = async ({ client, magpie }, pluginOptions = {}) =
 
       async refresh(auth) {
         if (!auth?.refresh) throw new Error("cx account has no refresh token");
-        const res = await fetch("https://auth.openai.com/oauth/token", {
+        const res = await fetchVia("https://auth.openai.com/oauth/token", {
           method: "POST",
           headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
           body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: auth.refresh, client_id: CLIENT_ID }),
-        });
+        }, auth.proxy || runtime.proxy);
         if (res.status === 400 || res.status === 401) {
           await report(auth, "invalid", "refresh 被拒绝，需要重新登录");
           throw Object.assign(new Error("cx refresh refused"), { signIn: "expired" });
@@ -336,7 +349,7 @@ export const CxAccountsPlugin = async ({ client, magpie }, pluginOptions = {}) =
           headers.set("authorization", "Bearer " + a.access);
           if (a.account_id) headers.set("chatgpt-account-id", a.account_id);
           headers.set("originator", "codex_cli_rs");
-          const res = await fetch(url, { ...init, headers });
+          const res = await fetchVia(url, { ...init, headers }, a.proxy || runtime.proxy);
           if (res.status === 401) await report(a, "invalid", "请求 401：令牌失效");
           else if (res.status === 403) await report(a, "invalid", "请求 403：出口或账号受限");
           return res;
@@ -346,9 +359,9 @@ export const CxAccountsPlugin = async ({ client, magpie }, pluginOptions = {}) =
       async usage(getAuth) {
         const a = await getAuth();
         try {
-          const res = await fetch(USAGE_URL, {
+          const res = await fetchVia(USAGE_URL, {
             headers: { authorization: "Bearer " + a.access, "chatgpt-account-id": a.account_id || "", accept: "application/json" },
-          });
+          }, a.proxy || runtime.proxy);
           if (res.status === 401) { await report(a, "invalid", "usage 401：令牌失效"); return { plan: a.plan || "", signIn: "expired" }; }
           if (!res.ok) return { plan: a.plan || "", error: `usage HTTP ${res.status}` };
           const j = await res.json();
