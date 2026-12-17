@@ -58,6 +58,7 @@
       .bar .fill { height: 100%; border-radius: 999px; }
       .pill { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; background: color-mix(in srgb, var(--accent) 14%, transparent); }
       .empty { color: var(--muted); font-size: 13px; padding: 14px 0; }
+      .foot { margin-top: 18px; color: var(--muted); font-size: 12px; text-align: center; }
     </style>
   </head>
   <body>
@@ -82,6 +83,7 @@
       </form>
 
       <section id="result" class="result"></section>
+      <div class="foot">CX 账号池 · v0.2.2 · 本地服务 <span id="svc"></span></div>
     </main>
 
     <script>
@@ -98,6 +100,7 @@
 
       const backendEl = $("#backend"), tokenEl = $("#token"), wantEl = $("#want");
       const btn = $("#pull"), statusEl = $("#status"), resultEl = $("#result");
+      try { $("#svc").textContent = location.origin; } catch {}
 
       // remember inputs locally (best effort; a sandboxed frame may refuse)
       try {
@@ -137,7 +140,8 @@
           else setStatus(`已拉取 ${j.count} 个账号（本地 ${j.local}/${j.max}）`, "ok");
           render(j.accounts || []);
         } catch (err) {
-          setStatus("拉取失败：" + (err && err.message ? err.message : err), "err");
+          const base = (() => { try { return location.origin; } catch { return "?"; } })();
+          setStatus("拉取失败：" + (err && err.message ? err.message : err) + "（服务地址 " + base + "，若为 null 说明未从本地服务加载，请在 magpie 更新插件到 ≥0.2.2 并重启）", "err");
         } finally { btn.disabled = false; }
       });
     </script>

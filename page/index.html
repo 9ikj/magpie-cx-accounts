@@ -3,20 +3,29 @@
   <head>
     <meta charset="utf-8" />
     <title>CX 账号池</title>
-    <!-- magpie serves a plugin page's files with connect-src 'none', so the page
-         cannot fetch anything itself. The supported pattern: navigate the frame
-         to the plugin's local service, which serves the actual UI (same-origin). -->
+    <!-- magpie serves a plugin page's own files with connect-src 'none', so this
+         page cannot fetch anything itself. Supported pattern: navigate the frame
+         to the plugin's local service, which serves the real UI (same-origin). -->
     <script src="_magpie/bridge.js"></script>
+    <style>
+      body{margin:0;font-family:ui-sans-serif,system-ui,sans-serif;color:#94a3b8;background:#0f172a;padding:22px;font-size:14px}
+      a{color:#8ab4ff}
+      code{background:#1e293b;padding:2px 6px;border-radius:6px;color:#e2e8f0}
+    </style>
   </head>
-  <body style="margin:0;font-family:ui-sans-serif,system-ui,sans-serif;color:#94a3b8;background:#0f172a">
-    <p style="padding:22px">正在连接 CX 账号池…</p>
+  <body>
+    <p>正在连接 CX 账号池服务…</p>
+    <p style="font-size:12px">目标：<code id="t">…</code></p>
+    <p style="font-size:12px">若长时间无反应，请先确认 magpie 已加载本插件（版本 ≥ 0.2.2）并重启。</p>
+    <p style="font-size:12px"><a id="lnk" href="#" target="_blank" rel="noreferrer">在新窗口打开服务页自测</a></p>
     <script>
       (async () => {
-        let target = "http://127.0.0.1:38471/";
+        let target = "http://127.0.0.1:39471/";
         try {
           await magpie.ready;
           if (magpie.service) target = magpie.service;
         } catch (e) {}
+        try { document.getElementById("t").textContent = target; document.getElementById("lnk").href = target; } catch (e) {}
         location.replace(target);
       })();
     </script>

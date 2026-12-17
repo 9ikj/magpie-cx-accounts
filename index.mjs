@@ -32,7 +32,7 @@ import { fileURLToPath } from "node:url";
 const CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann";
 const CODEX_BASE = "https://chatgpt.com/backend-api/codex";
 const USAGE_URL = "https://chatgpt.com/backend-api/wham/usage";
-const PAGE_SERVICE_PORT = 38471; // overridable via the plugin option "port"
+const PAGE_SERVICE_PORT = 39471; // overridable via the plugin option "port"
 
 const PAGE_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "page");
 const APP_HTML_PATH = path.join(PAGE_DIR, "app.html");
