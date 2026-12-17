@@ -89,7 +89,7 @@
       <div class="heldbar"><span id="held" class="status"></span><button type="button" id="reset" class="ghost">重置本地持有</button></div>
 
       <section id="result" class="result"></section>
-      <div class="foot">CX 账号池 · v0.2.5 · 本地服务 <span id="svc"></span></div>
+      <div class="foot">CX 账号池 · <span id="ver">v?</span> · 本地服务 <span id="svc"></span></div>
     </main>
 
     <script>
@@ -136,6 +136,10 @@
           if (j.accounts && j.accounts.length) parts.push("：" + j.accounts.join("、"));
           const el = $("#held");
           if (el) { el.textContent = parts.join(" "); el.className = "status" + (over ? " err" : ""); }
+          // Live version of the serving plugin host: an old host (still
+          // holding the port after an update) reports none.
+          const verEl = $("#ver");
+          if (verEl) verEl.textContent = j.version ? "v" + j.version : "旧版服务（请重启 magpie）";
         } catch (e) {}
       }
       $("#reset").onclick = async () => {

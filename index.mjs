@@ -3,8 +3,10 @@
 // Provider side: pulls Codex accounts from a cx-manager backend (by
 // distribution token), registers each as a saved account for the `cx`
 // provider so magpie rotates between them, proxies requests to the ChatGPT
-// Codex backend with the selected account's token, reports each account's
-// 5h / 7d allowance, and reports degraded / invalid accounts back.
+// Codex backend with the selected account's token, lists the models each
+// account really has (from the Codex backend's own /models catalog), reports
+// each account's 5h / 7d allowance, and reports degraded / invalid accounts
+// back.
 //
 // Page side: the plugin ships a page (magpie.page → page/index.html). The page
 // is a small form: fill in the backend URL + distribution token + how many to
@@ -18,9 +20,12 @@
 //     stops at max_accounts (so a backend reset or a second run can't push the
 //     local count over the limit).
 //
-// Configuration (env or magpie provider options), for the background sync:
-//   CX_BACKEND_URL, CX_TOKEN, CX_WANT, CX_SYNC_MS (default 60000)
-//   CX_STATE_FILE  ledger path (default ~/.magpie-cx-accounts.json)
+// Configuration (plugin options from plugins.json — set with
+// `magpie plugin options magpie-cx-accounts '{"backend": …, "token": …}'` —
+// or env), for the background sync:
+//   backend / CX_BACKEND_URL, token / CX_TOKEN, want / CX_WANT,
+//   syncMs / CX_SYNC_MS (default 60000), proxy / CX_PROXY
+//   CX_STATE_FILE  ledger path (default <magpie config dir>/plugin-data/magpie-cx-accounts/ledger.json)
 
 import http from "node:http";
 import fs from "node:fs";
@@ -31,23 +36,83 @@ import { fileURLToPath } from "node:url";
 
 const CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann";
 const CODEX_BASE = "https://chatgpt.com/backend-api/codex";
+const MODELS_URL = CODEX_BASE + "/models"; // the catalog the Codex CLI itself reads
 const USAGE_URL = "https://chatgpt.com/backend-api/wham/usage";
 const PAGE_SERVICE_PORT = 39471; // overridable via the plugin option "port"
 
 const PAGE_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "page");
 const APP_HTML_PATH = path.join(PAGE_DIR, "app.html");
+const PKG_PATH = path.join(PAGE_DIR, "..", "package.json");
 
-const MODELS = {
-  "gpt-6.3-astra": { name: "GPT-6.3 Astra", limit: { context: 400000, output: 128000 } },
-  "gpt-5.6-sol": { name: "GPT-5.6 Sol", limit: { context: 272000, output: 128000 } },
-  "codex-auto-review": { name: "Codex Auto Review", limit: { context: 128000, output: 32000 } },
+// The plugin's own version, reported by /state and /health and shown in the
+// page footer, so the user can tell whether the page is served by the
+// current install (an old plugin host still holding the port shows as 旧版服务).
+let PLUGIN_VERSION = "";
+try { PLUGIN_VERSION = String(JSON.parse(fs.readFileSync(PKG_PATH, "utf8")).version || ""); } catch {}
+
+// Placeholder models only: shown before any account is pulled, or when the
+// Codex /models catalog can't be reached. The real, per-account list is
+// fetched live in the `provider.models` hook below — this never overrides it.
+const FALLBACK_MODELS = {
+  "gpt-6.2-sol": { name: "GPT-6.2 Sol", limit: { context: 272000, output: 128000 } },
 };
 
-function cfgOpt(magpie, key, envKey, dflt) {
-  try {
-    const v = magpie?.option?.("cx", key);
-    if (typeof v === "string" && v) return v;
-  } catch {}
+// catalogToModels maps the Codex backend's /models catalog (its ModelInfo
+// entries, as codex-rs defines them) to OpenCode Model objects keyed by id.
+// Hidden (visibility != "list") and non-API models are left out. Pure, so it
+// can be unit-tested via _internal.
+function catalogToModels(j) {
+  const catalog = Array.isArray(j?.models) ? j.models : [];
+  const out = {};
+  for (const m of catalog) {
+    const id = String(m?.slug || "").trim();
+    if (!id) continue;
+    // visibility: "list" | "hide" | "none" — keep only what the picker shows
+    if (String(m?.visibility ?? "list").toLowerCase() !== "list") continue;
+    if (m?.supported_in_api === false) continue;
+    const context = Number(m?.context_window ?? m?.max_context_window) || 0;
+    const levels = Array.isArray(m?.supported_reasoning_levels) ? m.supported_reasoning_levels : [];
+    const variants = {};
+    for (const lvl of levels) {
+      const key = String(lvl?.effort ?? "").trim();
+      if (key) variants[key] = {};
+    }
+    const input = Array.isArray(m?.input_modalities) && m.input_modalities.length
+      ? m.input_modalities.map((x) => String(x).toLowerCase())
+      : ["text"];
+    const model = {
+      name: m?.display_name || id,
+      reasoning: levels.length > 0,
+      tool_call: true,
+      modalities: { input },
+    };
+    if (context > 0) {
+      // The catalog reports no output limit; 128k is the Codex family default.
+      model.limit = { context, output: 128000 };
+    }
+    if (Object.keys(variants).length > 0) model.variants = variants;
+    const tiers = (Array.isArray(m?.service_tiers) ? m.service_tiers : [])
+      .map((t) => t?.id)
+      .filter(Boolean);
+    if (tiers.length > 0) model.serviceTiers = tiers;
+    if (m?.supports_search_tool === true) model.searchTool = true;
+    out[id] = model;
+  }
+  return out;
+}
+
+// _internal holds what the unit tests need; the host runs only exported
+// functions (and {server} objects), so a plain object export is safe.
+export const _internal = { catalogToModels };
+
+// cfgOpt reads a string option the way the plugin host hands it to us:
+// first the plugin's own options in plugins.json (the plugin function's
+// second argument — magpie.option() is only for the on/off switches an
+// auth hook declares in auth.options, never for strings), then the env.
+function cfgOpt(opts, key, envKey, dflt) {
+  const v = opts?.[key];
+  if (typeof v === "string" && v !== "") return v;
+  if (typeof v === "number" && Number.isFinite(v)) return String(v);
   const e = process.env[envKey];
   return e !== undefined && e !== "" ? e : dflt;
 }
@@ -63,37 +128,85 @@ function fetchVia(url, init, proxy) {
   return fetch(url, init);
 }
 
-export const CxAccountsPlugin = async ({ client, magpie }, pluginOptions = {}) => {
+// A 401 that only names a model isn't the sign-in's fault (magpie reads such
+// an answer as "kept"); any other 401/403 is, and the account is reported
+// invalid and dropped so a replacement can be pulled.
+const MODEL_ONLY_401 = /model[^\n]{0,60}(not (available|found|supported|served)|unsupported|not exist)|model_not_found|模型不支持|模型不可用/i;
+async function isModelOnly401(res) {
+  try { return MODEL_ONLY_401.test(await res.clone().text()); } catch { return false; }
+}
+
+export const CxAccountsPlugin = async ({ client, magpie, directory }, pluginOptions = {}) => {
   const pagePort = Number(pluginOptions?.port) || PAGE_SERVICE_PORT;
-  const stateFile = process.env.CX_STATE_FILE || path.join(os.homedir(), ".magpie-cx-accounts.json");
+
+  // The ledger lives in magpie's config folder (the documented place for a
+  // plugin's files), under plugin-data/ as community plugins do. The old
+  // ~/.magpie-cx-accounts.json is migrated on first run.
+  const stateDir = path.join(String(directory || os.homedir()), "plugin-data", "magpie-cx-accounts");
+  const stateFile = process.env.CX_STATE_FILE || path.join(stateDir, "ledger.json");
+  const legacyStateFile = path.join(os.homedir(), ".magpie-cx-accounts.json");
+  if (stateFile !== process.env.CX_STATE_FILE) {
+    try { fs.readFileSync(stateFile); } catch {
+      try {
+        const legacy = fs.readFileSync(legacyStateFile, "utf8");
+        JSON.parse(legacy);
+        fs.mkdirSync(path.dirname(stateFile), { recursive: true });
+        fs.writeFileSync(stateFile, legacy);
+      } catch {}
+    }
+  }
 
   const runtime = {
-    backend: cfgOpt(magpie, "backend", "CX_BACKEND_URL", ""),
-    token: cfgOpt(magpie, "token", "CX_TOKEN", ""),
-    want: parseInt(cfgOpt(magpie, "want", "CX_WANT", "0"), 10) || 0,
-    proxy: cfgOpt(magpie, "proxy", "CX_PROXY", ""),
+    backend: cfgOpt(pluginOptions, "backend", "CX_BACKEND_URL", ""),
+    token: cfgOpt(pluginOptions, "token", "CX_TOKEN", ""),
+    want: parseInt(cfgOpt(pluginOptions, "want", "CX_WANT", "0"), 10) || 0,
+    proxy: cfgOpt(pluginOptions, "proxy", "CX_PROXY", ""),
   };
   const syncMs = () => {
-    const n = parseInt(cfgOpt(magpie, "syncMs", "CX_SYNC_MS", "60000"), 10);
+    const n = parseInt(cfgOpt(pluginOptions, "syncMs", "CX_SYNC_MS", "60000"), 10);
     return Number.isFinite(n) ? n : 60000;
   };
 
+  // Logging goes through client.app.log, the API the host documents; anything
+  // printed to the console is turned into a host log line anyway.
   function log(level, msg) {
-    try { magpie?.log?.(level, msg); } catch {}
+    try {
+      const p = client?.app?.log?.({ body: { level, service: "cx", message: String(msg) } });
+      if (p && typeof p.catch === "function") p.catch(() => {});
+      return;
+    } catch {}
+    try { console.error(`cx: ${msg}`); } catch {}
   }
 
   // ---- persisted ledger of accounts this plugin keeps in magpie ----
   let ledger = { accounts: [] };
+  let saved = {};
   try {
     const j = JSON.parse(fs.readFileSync(stateFile, "utf8"));
     if (j && Array.isArray(j.accounts)) ledger.accounts = j.accounts.filter((e) => e && e.key && e.email);
-    if (j && typeof j.proxy === "string" && !runtime.proxy) runtime.proxy = j.proxy;
+    if (j && typeof j === "object") saved = j;
   } catch {}
+  // Everything the page saved earlier survives a restart: without this, a
+  // plugin configured only through its page would stop syncing, reporting
+  // and reporting refreshed credentials after magpie restarts. Plugin
+  // options and env win over the saved copy.
+  if (!runtime.proxy && typeof saved.proxy === "string") runtime.proxy = saved.proxy;
+  if (!runtime.backend && typeof saved.backend === "string") runtime.backend = saved.backend;
+  if (!runtime.token && typeof saved.token === "string") runtime.token = saved.token;
+  if (!runtime.want && Number(saved.want) > 0) runtime.want = Number(saved.want);
   function saveState() {
     try {
+      fs.mkdirSync(path.dirname(stateFile), { recursive: true });
       const tmp = stateFile + ".tmp";
-      fs.writeFileSync(tmp, JSON.stringify({ accounts: ledger.accounts, proxy: runtime.proxy || "" }, null, 0));
+      fs.writeFileSync(tmp, JSON.stringify({
+        accounts: ledger.accounts,
+        proxy: runtime.proxy || "",
+        backend: runtime.backend || "",
+        token: runtime.token || "",
+        want: runtime.want || 0,
+      }, null, 0));
       fs.renameSync(tmp, stateFile);
+      try { fs.chmodSync(stateFile, 0o600); } catch {} // best effort (POSIX)
     } catch (e) {
       log("error", `cx state save: ${e?.message || e}`);
     }
@@ -130,37 +243,54 @@ export const CxAccountsPlugin = async ({ client, magpie }, pluginOptions = {}) =
     return j;
   }
 
-  // Register accounts, never letting the ledger grow past `max`.
+  // Register accounts, never letting the ledger grow past `max`. Each account
+  // is saved as soon as its sign-in lands, so a failure halfway through can't
+  // leave the backend thinking it handed out an account magpie never got: the
+  // entry is rolled back and the account released so it can be pulled again.
   async function register(accounts, max) {
     const registered = [];
     for (const a of accounts) {
       const email = String(a.email || "").toLowerCase();
       if (!email) continue;
       let entry = ledger.accounts.find((e) => e.email === email);
-      if (!entry) {
+      const isNew = !entry;
+      if (isNew) {
         if (ledger.accounts.length >= max) break; // hard ceiling
         entry = { key: keyForEmail(email, ledger.accounts.length === 0), email };
         ledger.accounts.push(entry);
       }
-      const expires = Date.parse(a.expires_at) || Date.now() + 3600 * 1000;
-      await client.auth.set({
-        path: { id: entry.key },
-        body: {
-          type: "oauth",
-          access: a.access_token,
-          refresh: a.refresh_token,
-          expires,
-          accountId: email,
-          id_token: a.id_token,
-          cx_id: a.id,
-          account_id: a.account_id,
-          plan: a.plan_type,
-          proxy: a.proxy_url || "",
-        },
-      });
+      // A zero handoff expiry ("0001-01-01…") parses to a negative number that
+      // `||` would keep: treat it as "refresh before first use" instead.
+      const parsed = Date.parse(a.expires_at);
+      const expires = Number.isFinite(parsed) && parsed > 0 ? parsed : Date.now() - 1000;
+      try {
+        await client.auth.set({
+          path: { id: entry.key },
+          body: {
+            type: "oauth",
+            access: a.access_token,
+            refresh: a.refresh_token,
+            expires,
+            accountId: email,
+            id_token: a.id_token,
+            cx_id: a.id,
+            account_id: a.account_id,
+            plan: a.plan_type,
+            proxy: a.proxy_url || "",
+          },
+        });
+      } catch (e) {
+        if (isNew) {
+          ledger.accounts = ledger.accounts.filter((x) => x !== entry);
+          saveState();
+          await backendRelease(email); // give the slot back to the backend
+        }
+        log("error", `cx register ${email}: ${e?.message || e}`);
+        continue;
+      }
+      saveState();
       registered.push({ email, key: entry.key });
     }
-    saveState();
     return registered;
   }
 
@@ -236,6 +366,49 @@ export const CxAccountsPlugin = async ({ client, magpie }, pluginOptions = {}) =
     } catch {}
   }
 
+  // OpenAI rotates refresh tokens, so once magpie renews an account's token
+  // the copy the backend still stores is dead — a later release + pull would
+  // hand it out again and the account would die as "invalid". Report the
+  // refreshed credentials back; best effort, the next refresh retries.
+  async function backendCredentials(a, creds) {
+    try {
+      const base = String(runtime.backend || "").replace(/\/+$/, "");
+      if (!base || !runtime.token) return;
+      const res = await fetch(base + "/api/plugin/credentials", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-cx-token": runtime.token },
+        body: JSON.stringify({
+          account_id: a?.cx_id || 0,
+          email: a?.accountId || "",
+          access_token: creds.access || "",
+          refresh_token: creds.refresh || "",
+          id_token: creds.id_token || "",
+          chatgpt_account_id: creds.account_id || "",
+          plan_type: creds.plan || "",
+          expires_at: new Date(creds.expires).toISOString(),
+        }),
+      });
+      if (!res.ok) log("warn", `cx credentials report: 后台 ${res.status}`);
+    } catch (e) {
+      log("warn", `cx credentials report: ${e?.message || e}`);
+    }
+  }
+
+  // An account that answered invalid is reported, then dropped from magpie
+  // and the ledger. The backend releases its slot on that report, so dropping
+  // it here lets the next sync pull a replacement instead of the plugin
+  // sitting on a dead account forever.
+  async function dropAccount(a) {
+    const email = String(a?.accountId || "").toLowerCase();
+    if (!email) return;
+    const entry = ledger.accounts.find((e) => e.email === email);
+    if (!entry) return;
+    try { if (client?.auth?.remove) await client.auth.remove({ path: { id: entry.key } }); } catch {}
+    ledger.accounts = ledger.accounts.filter((e) => e.email !== email);
+    saveState();
+    log("info", `cx: 已移除失效账号 ${email}`);
+  }
+
   // Remove every account this plugin registered (from magpie + release on the
   // backend) and clear the ledger. Lets the operator reset a stale/over-limit
   // local count in one click.
@@ -252,11 +425,19 @@ export const CxAccountsPlugin = async ({ client, magpie }, pluginOptions = {}) =
   }
 
   // ---- local page service (magpie.page.service) ----
+  // The page is served by this service itself (the iframe navigates to it),
+  // so every request it makes is same-origin and needs no CORS. The wildcard
+  // CORS headers this server once sent only let any website in the user's
+  // browser read /state (emails) and POST /reset (releases every account):
+  // they are gone, and a request carrying a foreign Origin is refused.
+  const ownOrigin = `http://127.0.0.1:${pagePort}`;
   const server = http.createServer((req, res) => {
-    res.setHeader("access-control-allow-origin", "*");
-    res.setHeader("access-control-allow-headers", "content-type");
-    res.setHeader("access-control-allow-methods", "GET,POST,OPTIONS");
-    if (req.method === "OPTIONS") { res.writeHead(204); res.end(); return; }
+    const origin = req.headers.origin;
+    if (typeof origin === "string" && origin !== "null" && origin !== ownOrigin) {
+      res.writeHead(403, { "content-type": "text/plain; charset=utf-8" });
+      res.end("forbidden");
+      return;
+    }
     const u = (req.url || "/").split("?")[0];
     if (req.method === "GET" && (u === "/" || u === "/index.html" || u === "/app.html")) {
       try {
@@ -271,7 +452,7 @@ export const CxAccountsPlugin = async ({ client, magpie }, pluginOptions = {}) =
     }
     if (req.method === "GET" && u === "/health") {
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ ok: true, local: ledger.accounts.length }));
+      res.end(JSON.stringify({ ok: true, local: ledger.accounts.length, version: PLUGIN_VERSION }));
       return;
     }
     if (req.method === "GET" && u === "/state") {
@@ -281,7 +462,7 @@ export const CxAccountsPlugin = async ({ client, magpie }, pluginOptions = {}) =
           try { const me = await backendMe(runtime.backend, runtime.token); max = Number(me?.token?.max_accounts) || null; } catch {}
         }
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ local: ledger.accounts.length, max, accounts: ledger.accounts.map((e) => e.email), proxy: runtime.proxy || "" }));
+        res.end(JSON.stringify({ local: ledger.accounts.length, max, accounts: ledger.accounts.map((e) => e.email), proxy: runtime.proxy || "", version: PLUGIN_VERSION }));
       })();
       return;
     }
@@ -326,8 +507,13 @@ export const CxAccountsPlugin = async ({ client, magpie }, pluginOptions = {}) =
   let listening = false;
   const listen = (attempt = 0) => {
     server.once("error", (e) => {
-      if ((e?.code === "EADDRINUSE" || e?.code === "EACCES") && attempt < 20) {
-        setTimeout(() => listen(attempt + 1), 250);
+      if ((e?.code === "EADDRINUSE" || e?.code === "EACCES") && attempt < 300) {
+        // After an update, magpie keeps the old plugin host alive while a
+        // reply finishes streaming, and its page service still holds the
+        // port. Keep retrying (500ms at first, then every 2s — about 9
+        // minutes) so this host takes the page over once the port frees,
+        // instead of giving up after 5 seconds and leaving the old page up.
+        setTimeout(() => listen(attempt + 1), attempt < 30 ? 500 : 2000);
       } else {
         log("error", `cx page service: ${e?.message || e}`);
       }
@@ -347,13 +533,51 @@ export const CxAccountsPlugin = async ({ client, magpie }, pluginOptions = {}) =
   return {
     config: async (cfg) => {
       cfg.provider = cfg.provider ?? {};
-      cfg.provider.cx = {
+      cfg.provider.cx ??= {
         name: "CX 账号池",
         npm: "@ai-sdk/openai",
         api: CODEX_BASE,
         website: runtime.backend || undefined,
-        models: MODELS,
+        models: FALLBACK_MODELS,
       };
+    },
+
+    // The real model list, asked of the Codex backend once per account
+    // (GET {CODEX_BASE}/models — the same catalog the Codex CLI refreshes).
+    provider: {
+      id: "cx",
+      async models(provider, { auth } = {}) {
+        if (!auth?.access) return provider.models;
+        try {
+          const headers = {
+            authorization: "Bearer " + auth.access,
+            originator: "codex_cli_rs",
+            "openai-beta": "responses=experimental",
+            accept: "application/json",
+          };
+          if (auth.account_id) headers["chatgpt-account-id"] = auth.account_id;
+          const res = await fetchVia(MODELS_URL, { headers }, auth.proxy || runtime.proxy);
+          if (res.status === 401 || res.status === 403) {
+            await report(auth, "invalid", `models ${res.status}：令牌失效`);
+            await dropAccount(auth);
+            throw Object.assign(new Error(`cx models HTTP ${res.status}`), { signIn: "expired" });
+          }
+          if (!res.ok) throw new Error(`cx models HTTP ${res.status}`);
+          const j = await res.json();
+          const out = catalogToModels(j);
+          if (Object.keys(out).length === 0) throw new Error("cx models: catalog is empty");
+          return out;
+        } catch (e) {
+          if (e?.signIn) throw e; // let magpie mark the account as needing a new sign-in
+          log("error", `cx models: ${e?.message || e}`);
+          // Keep the list magpie already had, marked so the editor says why.
+          const list = { ...provider.models };
+          list[Symbol.for("magpie.fellBack")] = true;
+          list[Symbol.for("magpie.fellBackWhy")] =
+            `无法读取 Codex 后端模型列表（${e?.message || e}），暂显示内置占位模型。`;
+          return list;
+        }
+      },
     },
 
     auth: {
@@ -362,9 +586,29 @@ export const CxAccountsPlugin = async ({ client, magpie }, pluginOptions = {}) =
         {
           type: "oauth",
           label: "从 CX 后台同步",
-          authorize: async () => {
-            await sync();
-            return { type: "failed", error: "已从 CX 后台同步账号，可在「CX 账号池」页查看（此提示不是错误）。" };
+          // magpie asks these before authorize (its own login flow), so the
+          // plugin can be set up without its page; answers land in `inputs`.
+          prompts: [
+            { type: "text", key: "backend", message: "cx-manager 后端地址", placeholder: "http://127.0.0.1:8787" },
+            { type: "password", key: "token", message: "分发令牌（cx_…）", placeholder: "cx_..." },
+            { type: "text", key: "want", message: "拉取数量（0 = 按后台剩余容量）", placeholder: "0" },
+          ],
+          async authorize(inputs = {}) {
+            const backend = String(inputs.backend || "").trim() || runtime.backend;
+            const token = String(inputs.token || "").trim() || runtime.token;
+            if (!backend || !token) {
+              return { type: "failed", error: "缺少后端地址或分发令牌：请填写后再试，或在「CX 账号池」页面里配置。" };
+            }
+            runtime.backend = backend;
+            runtime.token = token;
+            runtime.want = parseInt(inputs.want, 10) || runtime.want || 0;
+            saveState();
+            try {
+              const r = await pullAndRegister(backend, token, runtime.want);
+              return { type: "failed", error: `已同步：本地持有 ${r.local}/${r.max} 个账号（本次新增 ${r.count} 个）。此提示不是错误。` };
+            } catch (e) {
+              return { type: "failed", error: `同步失败：${e?.message || e}` };
+            }
           },
         },
       ],
@@ -378,6 +622,7 @@ export const CxAccountsPlugin = async ({ client, magpie }, pluginOptions = {}) =
         }, auth.proxy || runtime.proxy);
         if (res.status === 400 || res.status === 401) {
           await report(auth, "invalid", "refresh 被拒绝，需要重新登录");
+          await dropAccount(auth);
           throw Object.assign(new Error("cx refresh refused"), { signIn: "expired" });
         }
         if (!res.ok) throw new Error(`cx refresh HTTP ${res.status}`);
@@ -390,7 +635,14 @@ export const CxAccountsPlugin = async ({ client, magpie }, pluginOptions = {}) =
           accountId = c.chatgpt_account_id || accountId;
           plan = c.chatgpt_plan_type || plan;
         } catch {}
-        return { access: tok.access_token, refresh: tok.refresh_token || auth.refresh, expires: Date.now() + 3600 * 1000, id_token: tok.id_token || auth.id_token, account_id: accountId, plan };
+        const expires = Date.now() + (Number(tok.expires_in) || 3600) * 1000;
+        // The backend stops refreshing a distributed account (this plugin is
+        // its refresh owner now), so hand the renewed credentials back.
+        void backendCredentials(auth, {
+          access: tok.access_token, refresh: tok.refresh_token || auth.refresh,
+          id_token: tok.id_token || auth.id_token, account_id: accountId, plan, expires,
+        });
+        return { access: tok.access_token, refresh: tok.refresh_token || auth.refresh, expires, id_token: tok.id_token || auth.id_token, account_id: accountId, plan };
       },
 
       loader: async (getAuth) => ({
@@ -402,8 +654,15 @@ export const CxAccountsPlugin = async ({ client, magpie }, pluginOptions = {}) =
           if (a.account_id) headers.set("chatgpt-account-id", a.account_id);
           headers.set("originator", "codex_cli_rs");
           const res = await fetchVia(url, { ...init, headers }, a.proxy || runtime.proxy);
-          if (res.status === 401) await report(a, "invalid", "请求 401：令牌失效");
-          else if (res.status === 403) await report(a, "invalid", "请求 403：出口或账号受限");
+          if (res.status === 401) {
+            if (!(await isModelOnly401(res))) {
+              await report(a, "invalid", "请求 401：令牌失效");
+              await dropAccount(a);
+            }
+          } else if (res.status === 403) {
+            await report(a, "invalid", "请求 403：出口或账号受限");
+            await dropAccount(a);
+          }
           return res;
         },
       }),
@@ -414,7 +673,11 @@ export const CxAccountsPlugin = async ({ client, magpie }, pluginOptions = {}) =
           const res = await fetchVia(USAGE_URL, {
             headers: { authorization: "Bearer " + a.access, "chatgpt-account-id": a.account_id || "", accept: "application/json" },
           }, a.proxy || runtime.proxy);
-          if (res.status === 401) { await report(a, "invalid", "usage 401：令牌失效"); return { plan: a.plan || "", signIn: "expired" }; }
+          if (res.status === 401) {
+            await report(a, "invalid", "usage 401：令牌失效");
+            await dropAccount(a);
+            return { plan: a.plan || "", signIn: "expired" };
+          }
           if (!res.ok) return { plan: a.plan || "", error: `usage HTTP ${res.status}` };
           const j = await res.json();
           const rl = j.rate_limit || {};

@@ -9,7 +9,8 @@
 - **拉取账号**：按分发令牌（token）向后台拉号，自动注册成 magpie 的 `cx` provider 账号，magpie 负责在多个账号间轮换。
 - **自动登录 / 免密**：账号的 access/refresh/id token 由后台下发，插件直接写入 magpie 账号存储，无需再手动登录。
 - **不再重复分配**：后台按 `token` 记录「谁在用哪个号」，已分配的号不会再发给别的 token；插件按 `max_accounts` 上限持有。
-- **自动标记**：请求 401/403、刷新被拒、额度读取 401 时，自动向后台 `report` 该号「失效」；后台随即停止分发。
+- **自动标记与补号**：请求 401/403（仅提到模型的 401 除外）、刷新被拒、额度读取 401 时，自动向后台 `report` 该号「失效」；后台随即释放该号的分配额度，插件也把它从本地移除，下一次同步自动补一个可用账号，不会卡在死号上。
+- **续期职责与凭据回传**：账号分发后，后台不再刷新它的 token（配额刷新也会跳过已分发账号），续期由本插件在 magpie 里完成（`auth.refresh`）；每次续期成功后，插件会把轮换出的新 access/refresh token 回传后台（`POST /api/plugin/credentials`），保证释放、再分发时凭据仍然有效。
 - **额度回显**：把 5H / 7D 额度上报 magpie 的用量页。
 
 ## 插件页面（GUI：填写信息拉取）
@@ -26,7 +27,7 @@
 
 - 插件在 magpie 本地持有的账号数**不会超过**该令牌的 `max_accounts`：
   - 后台分配是**原子**的（即使并发拉取也不会超过上限）；
-  - 插件用本地台账（`~/.magpie-cx-accounts.json`，可用 `CX_STATE_FILE` 覆盖）记录已持有的账号，达到上限即停止，重复拉取也不会超。
+  - 插件用本地台账（magpie 配置目录下的 `plugin-data/magpie-cx-accounts/ledger.json`，可用 `CX_STATE_FILE` 覆盖；旧版 `~/.magpie-cx-accounts.json` 会自动迁移）记录已持有的账号，达到上限即停止，重复拉取也不会超。插件页面里保存的后端地址、分发令牌与拉取数量也记在这份台账里（权限 0600），重启后自动恢复；插件选项与环境变量优先。
 - 每个账号以独立 key 存入 magpie（首个 `cx`，其余 `cx#<hash>`），所以上限 >1 时确实是多个账号在轮换。
 - 想强制重置本地持有：删除该台账文件并重启 magpie（会重新按上限拉取）。
 
@@ -42,14 +43,21 @@ github:9ikj/magpie-cx-accounts
 
 ## 配置
 
-插件读取以下环境变量（或 magpie 的 provider 选项 `cx.backend` / `cx.token`）：
+插件按以下顺序读取配置（插件的 options 优先于环境变量）。插件的 options 就是 `plugins.json` 里它这一项的 `options`，用命令设置：
 
-| 变量 | 说明 |
+```bash
+magpie plugin options magpie-cx-accounts '{"backend": "http://127.0.0.1:8787", "token": "cx_xxx", "want": 0, "syncMs": 60000, "proxy": ""}'
+```
+
+| 选项 / 环境变量 | 说明 |
 | --- | --- |
-| `CX_BACKEND_URL` | cx-manager 地址，如 `http://127.0.0.1:8787` |
-| `CX_TOKEN` | 在 cx-manager「分发令牌」页创建的令牌（`cx_...`） |
-| `CX_WANT` | 每次同步拉取数量，0=按后台剩余容量（默认 0） |
-| `CX_SYNC_MS` | 后台同步间隔毫秒（默认 60000，0 关闭） |
+| `backend` / `CX_BACKEND_URL` | cx-manager 地址，如 `http://127.0.0.1:8787` |
+| `token` / `CX_TOKEN` | 在 cx-manager「分发令牌」页创建的令牌（`cx_...`） |
+| `want` / `CX_WANT` | 每次同步拉取数量，0=按后台剩余容量（默认 0） |
+| `syncMs` / `CX_SYNC_MS` | 后台同步间隔毫秒（默认 60000，0 关闭） |
+| `proxy` / `CX_PROXY` | 访问 OpenAI（刷新 token / 对话 / 额度 / 模型目录）的默认代理，如 `http://127.0.0.1:7890`；账号自带 `proxy_url` 时优先用账号的。仅在 magpie 的 Bun 插件宿主下生效 |
+
+也可以不预先配置：在 magpie 里对 `cx` 供应商点登录（「从 CX 后台同步」），magpie 会依次询问后端地址、分发令牌和拉取数量，然后自动同步。插件页面（「CX 账号池」）里填的信息保存在本地，与这里的配置等价。
 
 > 降智账号请在 cx-manager 后台把它从「降智」改回「正常」，即可重新参与分发；插件本身只上报失效。
 
@@ -75,5 +83,7 @@ CODEX_HOME=./cx-accounts/user@example.com codex
 
 ## 说明与边界
 
-- v0.1。插件严格按 magpie 的 provider 插件契约（`config` / `auth.methods` / `auth.loader` / `auth.refresh` / `auth.usage`）编写；不同 magpie 版本字段可能有差异，请以你的 magpie 版本的插件文档为准，必要时调整 `index.mjs`。
+- v0.1。插件严格按 magpie 的 provider 插件契约（`config` / `auth.methods` / `auth.loader` / `auth.refresh` / `auth.usage` / `provider.models`）编写；不同 magpie 版本字段可能有差异，请以你的 magpie 版本的插件文档为准，必要时调整 `index.mjs`。
+- **模型列表是真实的**：每个账号的模型列表由 Codex 后端自己的 `/models` 目录接口实时读取（与 Codex CLI 同源），含模型名、上下文窗口、推理档位（reasoning variants）、输入模态、服务档位等；读取失败时才回退到内置占位模型，并在 magpie 里注明原因。
+- **更新插件后页面不刷新？** magpie 更新插件会重启插件宿主，但仍在流式返回的旧宿主会先活一会儿，页面服务端口（39471）短暂由旧宿主持有；新宿主会自动重试接管（最长约 9 分钟）。页面页脚显示当前服务版本：更新后应显示新版本号；若显示「旧版服务（请重启 magpie）」或旧版本号，重启 magpie 即可。
 - 独立拉取器 `cx-pull` 与后台 API 已端到端验证；插件 hook 部分建议在你的 magpie 上实测确认。
