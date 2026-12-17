@@ -1,22 +1,30 @@
-// magpie-cx-accounts — an OpenCode / magpie provider plugin.
+// magpie-cx-accounts — an OpenCode / magpie provider plugin, with its own page.
 //
-// It pulls Codex accounts from a cx-manager backend (by distribution token),
-// registers each as a saved account for the `cx` provider so magpie rotates
-// between them, proxies requests to the ChatGPT Codex backend with the
-// selected account's token, reports each account's 5h / 7d allowance, and
-// reports degraded / invalid accounts back to cx-manager — which then stops
-// distributing them and keeps them (degraded ones can be set back to normal
-// in the dashboard).
+// Provider side: pulls Codex accounts from a cx-manager backend (by
+// distribution token), registers each as a saved account for the `cx`
+// provider so magpie rotates between them, proxies requests to the ChatGPT
+// Codex backend with the selected account's token, reports each account's
+// 5h / 7d allowance, and reports degraded / invalid accounts back.
 //
-// Configuration (environment variables, or magpie provider options):
-//   CX_BACKEND_URL  e.g. http://127.0.0.1:8787      (required)
-//   CX_TOKEN        the distribution token secret   (required)
-//   CX_WANT         how many accounts to pull each sync (default: backend cap)
+// Page side: the plugin ships a page (magpie.page → page/index.html). The page
+// is a small form: fill in the backend URL + distribution token + how many to
+// pull, press 拉取账号. It talks to a local HTTP service this module runs
+// (magpie.page.service, port 3478) which does the pull and registers the
+// accounts with magpie — so the page never needs the network or CORS.
+//
+// Configuration (environment variables or magpie provider options), for the
+// background sync only; the page sets these at runtime too:
+//   CX_BACKEND_URL  e.g. http://127.0.0.1:8787
+//   CX_TOKEN        the distribution token secret
+//   CX_WANT         accounts to pull each sync (0 = backend cap)
 //   CX_SYNC_MS      background sync interval ms (default 60000; 0 disables)
+
+import http from "node:http";
 
 const CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann";
 const CODEX_BASE = "https://chatgpt.com/backend-api/codex";
 const USAGE_URL = "https://chatgpt.com/backend-api/wham/usage";
+const PAGE_SERVICE_PORT = 38471; // unique-ish; overridable via the plugin option "port"
 
 const MODELS = {
   "gpt-6.3-astra": { name: "GPT-6.3 Astra", limit: { context: 400000, output: 128000 } },
@@ -24,94 +32,154 @@ const MODELS = {
   "codex-auto-review": { name: "Codex Auto Review", limit: { context: 128000, output: 32000 } },
 };
 
-function cfgOption(magpie, key, envKey, dflt) {
+function cfgOpt(magpie, key, envKey, dflt) {
   try {
     const v = magpie?.option?.("cx", key);
     if (typeof v === "string" && v) return v;
-  } catch {
-    /* ignore */
-  }
+  } catch {}
   const e = process.env[envKey];
   return e !== undefined && e !== "" ? e : dflt;
 }
 
-export const CxAccountsPlugin = async ({ client, magpie }) => {
-  const backend = () => cfgOption(magpie, "backend", "CX_BACKEND_URL", "");
-  const token = () => cfgOption(magpie, "token", "CX_TOKEN", "");
-  const want = () => parseInt(cfgOption(magpie, "want", "CX_WANT", "0"), 10) || 0;
+export const CxAccountsPlugin = async ({ client, magpie }, pluginOptions = {}) => {
+  const pagePort = Number(pluginOptions?.port) || PAGE_SERVICE_PORT;
+  // Runtime settings; the page updates these when it pulls.
+  const runtime = {
+    backend: cfgOpt(magpie, "backend", "CX_BACKEND_URL", ""),
+    token: cfgOpt(magpie, "token", "CX_TOKEN", ""),
+    want: parseInt(cfgOpt(magpie, "want", "CX_WANT", "0"), 10) || 0,
+  };
   const syncMs = () => {
-    const v = cfgOption(magpie, "syncMs", "CX_SYNC_MS", "60000");
-    const n = parseInt(v, 10);
+    const n = parseInt(cfgOpt(magpie, "syncMs", "CX_SYNC_MS", "60000"), 10);
     return Number.isFinite(n) ? n : 60000;
   };
 
-  async function api(path, body, method = "POST") {
-    const base = backend().replace(/\/+$/, "");
-    if (!base) throw new Error("cx-manager backend URL not configured (CX_BACKEND_URL)");
-    const res = await fetch(base + path, {
-      method,
-      headers: { "content-type": "application/json", "x-cx-token": token() },
-      body: body === undefined ? undefined : JSON.stringify(body),
+  function log(level, msg) {
+    try { magpie?.log?.(level, msg); } catch {}
+  }
+
+  async function backendPull(backend, token, want) {
+    const base = String(backend || "").replace(/\/+$/, "");
+    if (!base) throw new Error("缺少后端地址");
+    if (!token) throw new Error("缺少分发令牌");
+    const res = await fetch(base + "/api/plugin/pull", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-cx-token": token },
+      body: JSON.stringify({ want: want || 0 }),
     });
     const text = await res.text();
     let data = {};
-    try {
-      data = text ? JSON.parse(text) : {};
-    } catch {
-      data = { raw: text };
-    }
-    if (!res.ok) throw new Error(`cx-manager ${path} → ${res.status}: ${data.error || text}`);
-    return data;
+    try { data = text ? JSON.parse(text) : {}; } catch { data = { raw: text }; }
+    if (!res.ok) throw new Error(`后台 ${res.status}: ${data.error || text}`);
+    return data.accounts || [];
   }
 
-  // Pull new accounts from the backend and register them as magpie accounts.
+  async function register(accounts) {
+    for (const a of accounts) {
+      const expires = Date.parse(a.expires_at) || Date.now() + 3600 * 1000;
+      await client.auth.set({
+        path: { id: "cx" },
+        body: {
+          type: "oauth",
+          access: a.access_token,
+          refresh: a.refresh_token,
+          expires,
+          accountId: a.email,
+          id_token: a.id_token,
+          cx_id: a.id,
+          account_id: a.account_id,
+          plan: a.plan_type,
+          proxy: a.proxy_url || "",
+        },
+      });
+    }
+  }
+
+  // Pull and register; returns the raw handoffs.
+  async function pullAndRegister(backend, token, want) {
+    const accounts = await backendPull(backend, token, want);
+    await register(accounts);
+    return accounts;
+  }
+
   async function sync() {
+    if (!runtime.backend || !runtime.token) return;
     try {
-      const { accounts } = await api("/api/plugin/pull", { want: want() });
-      for (const a of accounts || []) {
-        const expires = Date.parse(a.expires_at) || Date.now() + 3600 * 1000;
-        await client.auth.set({
-          path: { id: "cx" },
-          body: {
-            type: "oauth",
-            access: a.access_token,
-            refresh: a.refresh_token,
-            expires,
-            accountId: a.email, // magpie's account identity for this provider
-            id_token: a.id_token,
-            // fields our hooks read back through getAuth():
-            cx_id: a.id,
-            account_id: a.account_id,
-            plan: a.plan_type,
-            proxy: a.proxy_url || "",
-          },
-        });
-      }
+      await pullAndRegister(runtime.backend, runtime.token, runtime.want);
     } catch (e) {
-      // Never let a sync failure take down magpie.
-      try {
-        magpie?.log?.("error", `cx sync: ${e?.message || e}`);
-      } catch {
-        /* ignore */
-      }
+      log("error", `cx sync: ${e?.message || e}`);
     }
   }
 
   async function report(a, action, detail) {
     try {
-      await api("/api/plugin/report", {
-        account_id: a?.cx_id || 0,
-        email: a?.accountId || "",
-        action,
-        detail: detail || "",
+      const base = String(runtime.backend || "").replace(/\/+$/, "");
+      if (!base) return;
+      await fetch(base + "/api/plugin/report", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-cx-token": runtime.token },
+        body: JSON.stringify({ account_id: a?.cx_id || 0, email: a?.accountId || "", action, detail: detail || "" }),
       });
-    } catch {
-      /* best effort */
-    }
+    } catch {}
   }
 
-  // Kick off an initial sync and a background sync loop.
-  void sync();
+  // ---- local page service (magpie.page.service, port 3478) ----
+  const server = http.createServer((req, res) => {
+    res.setHeader("access-control-allow-origin", "*");
+    res.setHeader("access-control-allow-headers", "content-type");
+    res.setHeader("access-control-allow-methods", "GET,POST,OPTIONS");
+    if (req.method === "OPTIONS") { res.writeHead(204); res.end(); return; }
+    if (req.method === "GET" && (req.url === "/" || req.url === "/health")) {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (req.method === "POST" && req.url.startsWith("/pull")) {
+      let raw = "";
+      req.on("data", (c) => (raw += c));
+      req.on("end", async () => {
+        const json = (code, obj) => { res.writeHead(code, { "content-type": "application/json" }); res.end(JSON.stringify(obj)); };
+        try {
+          const j = raw ? JSON.parse(raw) : {};
+          const backend = String(j.backend || runtime.backend || "").trim();
+          const token = String(j.token || runtime.token || "").trim();
+          const want = parseInt(j.want, 10) || 0;
+          if (!backend || !token) return json(400, { error: "缺少后端地址或分发令牌" });
+          runtime.backend = backend; runtime.token = token; runtime.want = want;
+          const accounts = await pullAndRegister(backend, token, want);
+          return json(200, {
+            count: accounts.length,
+            accounts: accounts.map((a) => ({
+              email: a.email,
+              plan: a.plan_type,
+              quota_5h: a.quota_5h_used,
+              quota_7d: a.quota_7d_used,
+              account_id: a.account_id,
+            })),
+          });
+        } catch (e) {
+          return json(500, { error: String(e?.message || e) });
+        }
+      });
+      return;
+    }
+    res.writeHead(404); res.end("not found");
+  });
+
+  let listening = false;
+  const listen = (attempt = 0) => {
+    server.once("error", (e) => {
+      if ((e?.code === "EADDRINUSE" || e?.code === "EACCES") && attempt < 20) {
+        setTimeout(() => listen(attempt + 1), 250);
+      } else {
+        log("error", `cx page service: ${e?.message || e}`);
+      }
+    });
+    server.listen(pagePort, "127.0.0.1", () => { listening = true; });
+  };
+  listen();
+
+  if (runtime.backend && runtime.token) void sync();
   const intervalMs = syncMs();
   let timer = null;
   if (intervalMs > 0) {
@@ -120,47 +188,36 @@ export const CxAccountsPlugin = async ({ client, magpie }) => {
   }
 
   return {
-    // Declare the provider and its models.
     config: async (cfg) => {
       cfg.provider = cfg.provider ?? {};
       cfg.provider.cx = {
         name: "CX 账号池",
         npm: "@ai-sdk/openai",
         api: CODEX_BASE,
-        website: backend() || undefined,
+        website: runtime.backend || undefined,
         models: MODELS,
       };
     },
 
     auth: {
       provider: "cx",
-      // A manual entry lets magpie list the provider before any account syncs.
       methods: [
         {
           type: "oauth",
           label: "从 CX 后台同步",
           authorize: async () => {
             await sync();
-            return {
-              type: "failed",
-              error: "已从 CX 后台同步账号，请稍候在账号列表查看（此提示不是错误）。",
-            };
+            return { type: "failed", error: "已从 CX 后台同步账号，可在「CX 账号池」页查看（此提示不是错误）。" };
           },
         },
       ],
 
-      // Renew an account's access token directly with OpenAI, and report a
-      // refused renewal to the backend as invalid.
       async refresh(auth) {
         if (!auth?.refresh) throw new Error("cx account has no refresh token");
         const res = await fetch("https://auth.openai.com/oauth/token", {
           method: "POST",
           headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
-          body: new URLSearchParams({
-            grant_type: "refresh_token",
-            refresh_token: auth.refresh,
-            client_id: CLIENT_ID,
-          }),
+          body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: auth.refresh, client_id: CLIENT_ID }),
         });
         if (res.status === 400 || res.status === 401) {
           await report(auth, "invalid", "refresh 被拒绝，需要重新登录");
@@ -175,20 +232,10 @@ export const CxAccountsPlugin = async ({ client, magpie }) => {
           const c = claims["https://api.openai.com/auth"] || {};
           accountId = c.chatgpt_account_id || accountId;
           plan = c.chatgpt_plan_type || plan;
-        } catch {
-          /* ignore */
-        }
-        return {
-          access: tok.access_token,
-          refresh: tok.refresh_token || auth.refresh,
-          expires: Date.now() + 3600 * 1000,
-          id_token: tok.id_token || auth.id_token,
-          account_id: accountId,
-          plan,
-        };
+        } catch {}
+        return { access: tok.access_token, refresh: tok.refresh_token || auth.refresh, expires: Date.now() + 3600 * 1000, id_token: tok.id_token || auth.id_token, account_id: accountId, plan };
       },
 
-      // Route requests to the ChatGPT Codex backend with the selected account.
       loader: async (getAuth) => ({
         baseURL: CODEX_BASE,
         async fetch(url, init) {
@@ -204,33 +251,20 @@ export const CxAccountsPlugin = async ({ client, magpie }) => {
         },
       }),
 
-      // Report the 5h / 7d allowance to magpie's Usage page.
       async usage(getAuth) {
         const a = await getAuth();
         try {
           const res = await fetch(USAGE_URL, {
-            headers: {
-              authorization: "Bearer " + a.access,
-              "chatgpt-account-id": a.account_id || "",
-              accept: "application/json",
-            },
+            headers: { authorization: "Bearer " + a.access, "chatgpt-account-id": a.account_id || "", accept: "application/json" },
           });
-          if (res.status === 401) {
-            await report(a, "invalid", "usage 401：令牌失效");
-            return { plan: a.plan || "", signIn: "expired" };
-          }
+          if (res.status === 401) { await report(a, "invalid", "usage 401：令牌失效"); return { plan: a.plan || "", signIn: "expired" }; }
           if (!res.ok) return { plan: a.plan || "", error: `usage HTTP ${res.status}` };
           const j = await res.json();
           const rl = j.rate_limit || {};
           const windows = [];
           const push = (w, name) => {
             if (!w) return;
-            windows.push({
-              name,
-              used: typeof w.used_percent === "number" ? w.used_percent : undefined,
-              resetsAt: w.reset_at ? (w.reset_at < 1e11 ? w.reset_at * 1000 : w.reset_at) : undefined,
-              span: w.limit_window_seconds || undefined,
-            });
+            windows.push({ name, used: typeof w.used_percent === "number" ? w.used_percent : undefined, resetsAt: w.reset_at ? (w.reset_at < 1e11 ? w.reset_at * 1000 : w.reset_at) : undefined, span: w.limit_window_seconds || undefined });
           };
           push(rl.primary_window, "5H");
           push(rl.secondary_window, "7D");
@@ -243,6 +277,7 @@ export const CxAccountsPlugin = async ({ client, magpie }) => {
 
     dispose: () => {
       if (timer) clearInterval(timer);
+      if (listening) { try { server.close(); } catch {} }
     },
   };
 };

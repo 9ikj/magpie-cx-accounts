@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>CX 账号池</title>
+    <link rel="stylesheet" href="style.css" />
+    <script src="_magpie/bridge.js"></script>
+    <script src="app.js" defer></script>
+  </head>
+  <body>
+    <main class="wrap">
+      <header class="head">
+        <div class="logo">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 3 7v10l9 5 9-5V7z"/><path d="m3 7 9 5 9-5"/><path d="M12 12v10"/></svg>
+        </div>
+        <div>
+          <h1>CX 账号池</h1>
+          <p class="muted">填入 cx-manager 后端地址与分发令牌，拉取账号进 magpie。</p>
+        </div>
+      </header>
+
+      <form id="form" class="card">
+        <label class="field">
+          <span>后端地址</span>
+          <input id="backend" type="url" placeholder="http://127.0.0.1:8787" autocomplete="off" required />
+        </label>
+        <label class="field">
+          <span>分发令牌</span>
+          <input id="token" type="text" placeholder="cx_..." autocomplete="off" required />
+        </label>
+        <label class="field">
+          <span>拉取数量</span>
+          <input id="want" type="number" min="0" value="0" />
+          <span class="hint">0 = 按后台剩余容量（不超过令牌上限）</span>
+        </label>
+        <div class="actions">
+          <button id="pull" type="submit">拉取账号</button>
+          <span id="status" class="status" role="status"></span>
+        </div>
+      </form>
+
+      <section id="result" class="result"></section>
+    </main>
+  </body>
+</html>
