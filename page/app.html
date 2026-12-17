@@ -58,6 +58,9 @@
       .bar .fill { height: 100%; border-radius: 999px; }
       .pill { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; background: color-mix(in srgb, var(--accent) 14%, transparent); }
       .empty { color: var(--muted); font-size: 13px; padding: 14px 0; }
+      .heldbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: 14px 0; }
+      .ghost { padding: 8px 14px; border: 1px solid var(--border); border-radius: 9px; background: var(--card); color: var(--fg); font: inherit; cursor: pointer; }
+      .ghost:hover { border-color: var(--accent); }
       .foot { margin-top: 18px; color: var(--muted); font-size: 12px; text-align: center; }
     </style>
   </head>
@@ -83,8 +86,10 @@
         <div class="actions"><button class="primary" id="pull" type="submit">拉取账号</button><span id="status" class="status" role="status"></span></div>
       </form>
 
+      <div class="heldbar"><span id="held" class="status"></span><button type="button" id="reset" class="ghost">重置本地持有</button></div>
+
       <section id="result" class="result"></section>
-      <div class="foot">CX 账号池 · v0.2.4 · 本地服务 <span id="svc"></span></div>
+      <div class="foot">CX 账号池 · v0.2.5 · 本地服务 <span id="svc"></span></div>
     </main>
 
     <script>
@@ -120,6 +125,26 @@
       const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
       const setStatus = (t, k) => { statusEl.textContent = t; statusEl.className = "status" + (k ? " " + k : ""); };
 
+      async function refreshState() {
+        try {
+          const r = await fetch("state");
+          const j = await r.json();
+          const over = j.max != null && j.local > j.max;
+          const parts = [`本地已持有 ${j.local} 个`];
+          if (j.max != null) parts.push(`上限 ${j.max}`);
+          if (over) parts.push("（已超过上限，请点『重置本地持有』或调大令牌上限）");
+          if (j.accounts && j.accounts.length) parts.push("：" + j.accounts.join("、"));
+          const el = $("#held");
+          if (el) { el.textContent = parts.join(" "); el.className = "status" + (over ? " err" : ""); }
+        } catch (e) {}
+      }
+      $("#reset").onclick = async () => {
+        if (!confirm("将从 magpie 移除本插件登记的账号并在后台释放，确定？")) return;
+        try { const r = await fetch("reset", { method: "POST" }); const j = await r.json(); setStatus(`已重置，移除 ${j.removed ?? 0} 个本地账号`, "ok"); refreshState(); }
+        catch (e) { setStatus("重置失败：" + (e && e.message ? e.message : e), "err"); }
+      };
+      refreshState();
+
       function render(rows) {
         if (!rows.length) { resultEl.innerHTML = '<p class="empty">没有拉到新账号（可能已达令牌上限或账号都在使用中）。</p>'; return; }
         resultEl.innerHTML = `<table><thead><tr><th>邮箱</th><th>套餐</th><th>5H 额度</th><th>7D 额度</th></tr></thead><tbody>` +
@@ -144,8 +169,8 @@
           render(j.accounts || []);
         } catch (err) {
           const base = (() => { try { return location.origin; } catch { return "?"; } })();
-          setStatus("拉取失败：" + (err && err.message ? err.message : err) + "（服务地址 " + base + "，若为 null 说明未从本地服务加载，请在 magpie 更新插件到 ≥0.2.2 并重启）", "err");
-        } finally { btn.disabled = false; }
+          setStatus("拉取失败：" + (err && err.message ? err.message : err) + "（服务地址 " + base + "，若为 null 说明未从本地服务加载，请在 magpie 更新插件到 ≥0.2.4 并重启）", "err");
+        } finally { btn.disabled = false; try { refreshState(); } catch (e) {} }
       });
     </script>
   </body>

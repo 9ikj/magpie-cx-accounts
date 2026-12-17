@@ -224,13 +224,41 @@ export const CxAccountsPlugin = async ({ client, magpie }, pluginOptions = {}) =
     } catch {}
   }
 
+  async function backendRelease(email) {
+    try {
+      const base = String(runtime.backend || "").replace(/\/+$/, "");
+      if (!base || !runtime.token || !email) return;
+      await fetch(base + "/api/plugin/release", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-cx-token": runtime.token },
+        body: JSON.stringify({ email }),
+      });
+    } catch {}
+  }
+
+  // Remove every account this plugin registered (from magpie + release on the
+  // backend) and clear the ledger. Lets the operator reset a stale/over-limit
+  // local count in one click.
+  async function resetLocal() {
+    let removed = 0;
+    for (const e of ledger.accounts.slice()) {
+      try { if (client?.auth?.remove) await client.auth.remove({ path: { id: e.key } }); } catch {}
+      await backendRelease(e.email);
+      removed++;
+    }
+    ledger.accounts = [];
+    saveState();
+    return removed;
+  }
+
   // ---- local page service (magpie.page.service) ----
   const server = http.createServer((req, res) => {
     res.setHeader("access-control-allow-origin", "*");
     res.setHeader("access-control-allow-headers", "content-type");
     res.setHeader("access-control-allow-methods", "GET,POST,OPTIONS");
     if (req.method === "OPTIONS") { res.writeHead(204); res.end(); return; }
-    if (req.method === "GET" && (req.url === "/" || req.url === "/index.html" || req.url === "/app.html")) {
+    const u = (req.url || "/").split("?")[0];
+    if (req.method === "GET" && (u === "/" || u === "/index.html" || u === "/app.html")) {
       try {
         const html = fs.readFileSync(APP_HTML_PATH, "utf8");
         res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
@@ -241,12 +269,36 @@ export const CxAccountsPlugin = async ({ client, magpie }, pluginOptions = {}) =
       }
       return;
     }
-    if (req.method === "GET" && req.url === "/health") {
+    if (req.method === "GET" && u === "/health") {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ ok: true, local: ledger.accounts.length }));
       return;
     }
-    if (req.method === "POST" && req.url.startsWith("/pull")) {
+    if (req.method === "GET" && u === "/state") {
+      (async () => {
+        let max = null;
+        if (runtime.backend && runtime.token) {
+          try { const me = await backendMe(runtime.backend, runtime.token); max = Number(me?.token?.max_accounts) || null; } catch {}
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ local: ledger.accounts.length, max, accounts: ledger.accounts.map((e) => e.email), proxy: runtime.proxy || "" }));
+      })();
+      return;
+    }
+    if (req.method === "POST" && u.startsWith("/reset")) {
+      (async () => {
+        try {
+          const n = await resetLocal();
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ removed: n, local: ledger.accounts.length }));
+        } catch (e) {
+          res.writeHead(500, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: String(e?.message || e) }));
+        }
+      })();
+      return;
+    }
+    if (req.method === "POST" && u.startsWith("/pull")) {
       let raw = "";
       req.on("data", (c) => (raw += c));
       req.on("end", async () => {
