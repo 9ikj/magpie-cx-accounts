@@ -1,0 +1,14 @@
+(async () => {
+  let target = "http://127.0.0.1:39471/";
+  try {
+    if (typeof magpie !== "undefined" && magpie.ready) {
+      await Promise.race([magpie.ready, new Promise((r) => setTimeout(r, 1500))]);
+      if (magpie.service) target = magpie.service;
+    }
+  } catch (e) {}
+  try {
+    const t = document.getElementById("t"); if (t) t.textContent = target;
+    const l = document.getElementById("lnk"); if (l) l.href = target;
+  } catch (e) {}
+  try { location.replace(target); } catch (e) {}
+})();

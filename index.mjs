@@ -20,7 +20,10 @@ const CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann";
 const CODEX_BASE = "https://chatgpt.com/backend-api/codex";
 const MODELS_URL = CODEX_BASE + "/models"; // the catalog the Codex CLI itself reads
 const USAGE_URL = "https://chatgpt.com/backend-api/wham/usage";
+const CANDY_Q = "不允许调用工具和联网。在一个黑色的袋子里放有三种口味的糖果，每种糖果有两种不同的形状，分别为圆形和五角星形，不同的形状靠手感可以分辨，现已知苹果味圆形有7颗、苹果味五角星形有7颗、桃子味圆形有9颗、桃子味五角星形有6颗、西瓜味圆形有8颗、西瓜味五角星形有4颗，参赛者需要在活动前决定摸出的糖果数目，那么最少取出多少个糖果才能保证手中同时拥有不同形状的苹果味和桃子味的糖，同时手中有圆形苹果味匹配五角星桃子味糖果，或者有圆形桃子味匹配五角星苹果味糖果都满足要求，最终只回复数字结果。";
 const PKG_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), "package.json");
+const PAGE_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "page");
+const IQ_HTML_PATH = path.join(PAGE_DIR, "iq.html");
 
 // The plugin's own version, reported by /state and /health and shown in the
 // page footer, so the user can tell whether the page is served by the
@@ -140,6 +143,7 @@ async function isModelOnly401(res) {
 }
 
 export const CxAccountsPlugin = async ({ client, magpie, directory }, pluginOptions = {}) => {
+  const pagePort = Number(pluginOptions?.port) || 39471;
   // The ledger lives in magpie's config folder (the documented place for a
   // plugin's files), under plugin-data/ as community plugins do. The old
   // ~/.magpie-cx-accounts.json is migrated on first run.
@@ -201,6 +205,13 @@ export const CxAccountsPlugin = async ({ client, magpie, directory }, pluginOpti
       return;
     } catch {}
     try { console.error(`cx: ${msg}`); } catch {}
+  }
+
+  const creds = new Map();
+  function noteCreds(a) {
+    const email = String(a.email || "").toLowerCase();
+    if (!email) return;
+    creds.set(email, { access: a.access_token, refresh: a.refresh_token, account_id: a.account_id, proxy: a.proxy_url || "" });
   }
 
   // ---- persisted ledger of accounts this plugin keeps in magpie ----
@@ -317,6 +328,7 @@ export const CxAccountsPlugin = async ({ client, magpie, directory }, pluginOpti
       }
       saveState();
       registered.push({ email, key: entry.key });
+      noteCreds(a);
     }
     return registered;
   }
@@ -557,6 +569,144 @@ export const CxAccountsPlugin = async ({ client, magpie, directory }, pluginOpti
     if (typeof timer?.unref === "function") timer.unref();
   }
 
+  // ---- IQ-check page service (magpie.page.service) ----
+  function escHtml(s) {
+    return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  }
+  function htmlDoc(title, body) {
+    return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${escHtml(title)}</title>
+<style>
+:root{color-scheme:light dark}
+body{margin:0;font-family:ui-sans-serif,system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:#f8fafc;color:#0f172a;padding:22px;font-size:14px;line-height:1.5}
+@media (prefers-color-scheme: dark){body{background:#0f172a;color:#e5e7eb}}
+h1{font-size:18px;margin:0 0 12px}
+a{color:#4f74f5}
+.ok{color:#16a34a}.err{color:#dc2626}
+.muted{opacity:.7;font-size:12px}
+pre{white-space:pre-wrap;word-break:break-word;background:rgba(127,127,127,.12);padding:12px;border-radius:10px;font-size:13px}
+table{width:100%;border-collapse:collapse;font-size:13px;margin:12px 0}th,td{text-align:left;padding:8px 10px;border-bottom:1px solid rgba(148,163,184,.35)}
+</style></head><body>${body}</body></html>`;
+  }
+  async function runCodexTest(cred, model, effort, question) {
+    const start = Date.now();
+    const body = {
+      model,
+      instructions: "You are a helpful assistant.",
+      input: [{ role: "user", content: [{ type: "input_text", text: question }] }],
+      reasoning: { effort },
+      store: false,
+      stream: true,
+    };
+    const res = await fetchVia(CODEX_BASE + "/responses", {
+      method: "POST",
+      headers: {
+        authorization: "Bearer " + cred.access,
+        "chatgpt-account-id": cred.account_id,
+        originator: clientHeaders.originator,
+        "user-agent": clientHeaders["user-agent"],
+        "content-type": "application/json",
+        accept: "text/event-stream",
+        ...clientHeaders,
+      },
+      body: JSON.stringify(body),
+    }, cred.proxy || runtime.proxy);
+    const text = await res.text();
+    const out = { status: res.status, elapsed_ms: Date.now() - start, output: "", usage: "", error: "" };
+    if (res.status < 200 || res.status >= 300) {
+      out.error = `HTTP ${res.status}: ${text.slice(0, 500)}`;
+      return out;
+    }
+    let acc = "";
+    for (const line of text.split("\n")) {
+      const t = line.trim();
+      if (!t.startsWith("data:")) continue;
+      const p = t.slice(5).trim();
+      if (!p || p === "[DONE]") continue;
+      try {
+        const ev = JSON.parse(p);
+        if (ev.type === "response.output_text.delta" && ev.delta) acc += ev.delta;
+        if (ev.type === "response.completed" && ev.response?.usage?.total_tokens) out.usage = "total_tokens=" + ev.response.usage.total_tokens;
+      } catch {}
+    }
+    out.output = acc || text.slice(0, 2000);
+    return out;
+  }
+  function testResultPage(out, email) {
+    const head = out.error ? `<p class="err">${escHtml(out.error)}</p>` : `<p class="ok">HTTP ${out.status} · ${out.elapsed_ms}ms</p>`;
+    const body = `<h1>测试结果</h1>${head}
+      <p class="muted">账号：${escHtml(email)}${out.usage ? " · " + escHtml(out.usage) : ""}</p>
+      <pre>${escHtml(out.output || "(空)")}</pre>
+      <p><a href="mark?email=${encodeURIComponent(email)}&action=degraded">标记为降智</a> · <a href="mark?email=${encodeURIComponent(email)}&action=invalid">标记为失效</a> · <a href="mark?email=${encodeURIComponent(email)}&action=active">标记为正常</a></p>
+      <p><a href="./">← 返回</a></p>`;
+    return htmlDoc("测试结果", body);
+  }
+  const iqServer = http.createServer((req, res) => {
+    const u = (req.url || "/").split("?")[0];
+    const send = (code, type, body) => { res.writeHead(code, { "content-type": type }); res.end(body); };
+    if (req.method === "GET" && (u === "/" || u === "/index.html")) {
+      try {
+        const html = fs.readFileSync(IQ_HTML_PATH, "utf8")
+          .replace("{{ACCOUNTS}}", ledger.accounts.map((e) => `<option value="${e.email}">${e.email}</option>`).join(""))
+          .replace("{{QUESTION}}", CANDY_Q)
+          .replace("{{VERSION}}", PLUGIN_VERSION);
+        send(200, "text/html; charset=utf-8", html);
+      } catch (e) { send(500, "text/plain; charset=utf-8", String(e?.message || e)); }
+      return;
+    }
+    if (req.method === "GET" && u === "/test") {
+      (async () => {
+        let out;
+        let email = "";
+        try {
+          const q = new URL(req.url || "/", `http://127.0.0.1:${pagePort}`).searchParams;
+          email = String(q.get("email") || "").toLowerCase();
+          const model = q.get("model") || "gpt-5.6-sol";
+          const effort = q.get("effort") || "high";
+          const question = q.get("q") || CANDY_Q;
+          const cred = creds.get(email);
+          if (!cred) throw new Error("没有找到该账号凭据，请先登录拉取账号");
+          out = await runCodexTest(cred, model, effort, question);
+        } catch (e) {
+          out = { status: 0, output: "", usage: "", elapsed_ms: 0, error: String(e?.message || e) };
+        }
+        send(200, "text/html; charset=utf-8", testResultPage(out, email));
+      })();
+      return;
+    }
+    if (req.method === "GET" && u === "/mark") {
+      (async () => {
+        const q = new URL(req.url || "/", `http://127.0.0.1:${pagePort}`).searchParams;
+        const email = String(q.get("email") || "").toLowerCase();
+        const action = q.get("action") || "";
+        let msg;
+        if (action === "degraded" || action === "invalid") {
+          await report({ accountId: email }, action, "智商检测页手动标记");
+          await backendRelease(email);
+          const r = await replaceAccount({ accountId: email });
+          msg = `已上报为「${action === "degraded" ? "降智" : "失效"}」，并自动补发 ${r?.count || 0} 个新账号（本地 ${r?.local ?? "?"}/${r?.max ?? "?"}）`;
+        } else if (action === "active") {
+          await report({ accountId: email }, "active", "智商检测页标记为正常");
+          msg = "已标记为正常";
+        } else {
+          msg = "未知操作";
+        }
+        send(200, "text/html; charset=utf-8", htmlDoc("标记结果", `<h1>${escHtml(msg)}</h1><p><a href="./">← 返回</a></p>`));
+      })();
+      return;
+    }
+    res.writeHead(404);
+    res.end("not found");
+  });
+  const listenIq = (attempt = 0) => {
+    iqServer.once("error", (e) => {
+      if ((e?.code === "EADDRINUSE" || e?.code === "EACCES") && attempt < 20) {
+        setTimeout(() => listenIq(attempt + 1), 300);
+      }
+    });
+    iqServer.listen(pagePort, "127.0.0.1");
+  };
+  listenIq();
+
   return {
     config: async (cfg) => {
       cfg.provider = cfg.provider ?? {};
@@ -615,7 +765,6 @@ export const CxAccountsPlugin = async ({ client, magpie, directory }, pluginOpti
           prompts: [
             { type: "text", key: "backend", message: "cx-manager 后端地址", placeholder: "http://127.0.0.1:8787" },
             { type: "password", key: "token", message: "分发令牌（cx_…）", placeholder: "cx_..." },
-            { type: "text", key: "proxy", message: "默认代理（可选）", placeholder: "http://127.0.0.1:7890" },
             { type: "text", key: "want", message: "拉取数量（0 = 按后台剩余容量）", placeholder: "0" },
           ],
           async authorize(inputs = {}) {
@@ -786,6 +935,7 @@ export const CxAccountsPlugin = async ({ client, magpie, directory }, pluginOpti
 
     dispose: () => {
       if (timer) clearInterval(timer);
+      try { iqServer.close(); } catch {}
     },
   };
 };

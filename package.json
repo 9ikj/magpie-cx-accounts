@@ -1,6 +1,6 @@
 {
   "name": "magpie-cx-accounts",
-  "version": "0.4.5",
+  "version": "0.4.6",
   "description": "Pull Codex accounts from a cx-manager backend and rotate them in magpie; report degraded / invalid accounts back.",
   "type": "module",
   "main": "./index.mjs",
@@ -8,9 +8,10 @@
     "cx-pull": "./bin/cx-pull.mjs"
   },
   "files": [
-    "index.mjs",
+    "README.md",
     "bin/",
-    "README.md"
+    "index.mjs",
+    "page/"
   ],
   "keywords": [
     "opencode",
@@ -29,6 +30,18 @@
     "maxConcurrency": 4,
     "providers": [
       "cx"
-    ]
+    ],
+    "page": {
+      "title": "智商检测",
+      "titles": {
+        "zh": "智商检测"
+      },
+      "file": "page/index.html",
+      "icon": "page/icon.svg",
+      "service": {
+        "port": 39471,
+        "option": "port"
+      }
+    }
   }
 }
