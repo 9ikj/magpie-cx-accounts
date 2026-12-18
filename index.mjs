@@ -417,6 +417,21 @@ export const CxAccountsPlugin = async ({ client, magpie, directory }, pluginOpti
     }
   }
 
+  // Pull replacements after accounts were dropped (invalid/degraded).
+  async function replenish() {
+    if (!runtime.backend || !runtime.token) return { count: 0, local: ledger.accounts.length, max: 0 };
+    try {
+      return await pullAndRegister(runtime.backend, runtime.token, runtime.want || 0);
+    } catch (e) {
+      log("error", `cx replenish: ${e?.message || e}`);
+      return { count: 0, local: ledger.accounts.length, max: 0, error: String(e?.message || e) };
+    }
+  }
+  function scheduleReplenish() {
+    if (!runtime.backend || !runtime.token) return;
+    setTimeout(() => { void replenish(); }, 0);
+  }
+
   async function report(a, action, detail) {
     try {
       const base = String(runtime.backend || "").replace(/\/+$/, "");
@@ -541,7 +556,7 @@ export const CxAccountsPlugin = async ({ client, magpie, directory }, pluginOpti
           const res = await fetchVia(url, { headers }, auth.proxy || runtime.proxy);
           if (res.status === 401 || res.status === 403) {
             await report(auth, "invalid", `models ${res.status}：令牌失效`);
-            await dropAccount(auth);
+            await dropAccount(auth); scheduleReplenish();
             throw Object.assign(new Error(`cx models HTTP ${res.status}`), { signIn: "expired" });
           }
           if (!res.ok) throw new Error(`cx models HTTP ${res.status}`);
@@ -609,7 +624,9 @@ export const CxAccountsPlugin = async ({ client, magpie, directory }, pluginOpti
           await report(a, status, "用户在 magpie 手动标记");
           await backendRelease(String(a?.accountId || "").toLowerCase());
           await dropAccount(a);
-          const msg = `已上报为「${label}」并从本地移除；后台不再分发该号，下次同步自动补新号。`;
+          const r = await replenish();
+          const extra = r && r.count > 0 ? `，已自动补发 ${r.count} 个新账号` : "（暂无可补新账号）";
+          const msg = `已上报为「${label}」并移除本地账号${extra}（本地 ${r?.local ?? ledger.accounts.length}/${r?.max ?? "?"}）。`;
           return { message: msg, messages: { zh: msg } };
         }
         throw new Error("未知操作");
@@ -627,7 +644,7 @@ export const CxAccountsPlugin = async ({ client, magpie, directory }, pluginOpti
         }, auth.proxy || runtime.proxy);
         if (res.status === 400 || res.status === 401) {
           await report(auth, "invalid", "refresh 被拒绝，需要重新登录");
-          await dropAccount(auth);
+          await dropAccount(auth); scheduleReplenish();
           throw Object.assign(new Error("cx refresh refused"), { signIn: "expired" });
         }
         if (!res.ok) throw new Error(`cx refresh HTTP ${res.status}`);
@@ -675,11 +692,11 @@ export const CxAccountsPlugin = async ({ client, magpie, directory }, pluginOpti
           if (res.status === 401) {
             if (!(await isModelOnly401(res))) {
               await report(a, "invalid", "请求 401：令牌失效");
-              await dropAccount(a);
+              await dropAccount(a); scheduleReplenish();
             }
           } else if (res.status === 403) {
             await report(a, "invalid", "请求 403：出口或账号受限");
-            await dropAccount(a);
+            await dropAccount(a); scheduleReplenish();
           }
           return res;
         },
@@ -693,7 +710,7 @@ export const CxAccountsPlugin = async ({ client, magpie, directory }, pluginOpti
           }, a.proxy || runtime.proxy);
           if (res.status === 401) {
             await report(a, "invalid", "usage 401：令牌失效");
-            await dropAccount(a);
+            await dropAccount(a); scheduleReplenish();
             return { plan: a.plan || "", signIn: "expired" };
           }
           if (!res.ok) return { plan: a.plan || "", error: `usage HTTP ${res.status}` };
@@ -720,8 +737,8 @@ export const CxAccountsPlugin = async ({ client, magpie, directory }, pluginOpti
             windows,
             actions: [
               { id: "sync", label: "从后台同步", labels: { zh: "从后台同步" }, confirm: "从后台同步账号？", confirms: { zh: "从后台同步账号？" } },
-              { id: "mark-degraded", label: "标记降智", labels: { zh: "标记降智" }, confirm: "标记为降智？后台将不再分发该号", confirms: { zh: "标记为降智？后台将不再分发该号" } },
-              { id: "mark-invalid", label: "标记失效", labels: { zh: "标记失效" }, confirm: "标记为失效？后台将不再分发该号", confirms: { zh: "标记为失效？后台将不再分发该号" } },
+              { id: "mark-degraded", label: "降智", labels: { zh: "降智" }, confirm: "标记为降智？后台将不再分发该号", confirms: { zh: "标记为降智？后台将不再分发该号" } },
+              { id: "mark-invalid", label: "失效", labels: { zh: "失效" }, confirm: "标记为失效？后台将不再分发该号", confirms: { zh: "标记为失效？后台将不再分发该号" } },
             ],
           };
           // Credits the plan goes on with past its allowance, as the
