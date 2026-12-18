@@ -382,15 +382,16 @@ export const CxAccountsPlugin = async ({ client, magpie, directory }, pluginOpti
     }
     const accounts = [...byEmail.values()];
     if (!accounts.length) throw new Error("没有可拉取的账号：该令牌已达上限，或后台暂无可分发账号");
-    const [first, ...rest] = accounts;
+    const [first] = accounts;
     const me = await backendMe(backend, token).catch(() => null);
     const max = Number(me?.token?.max_accounts) || accounts.length;
-    await register(rest, max);
+    // Register EVERY account under a deterministic key (id / id#hash). magpie's
+    // settle() dedups the returned sign-in by accountId onto that same key, so
+    // the account this returns is NOT saved under a different fresh key — which
+    // is what used to make dropAccount remove the wrong entry and empty the
+    // provider during a swap.
+    await register(accounts, max);
     const email = String(first.email || "").toLowerCase();
-    if (!ledger.accounts.some((e) => e.email === email) && ledger.accounts.length < max) {
-      ledger.accounts.push({ key: keyForEmail(email, ledger.accounts.length === 0), email });
-      saveState();
-    }
     const parsed = Date.parse(first.expires_at);
     const expires = Number.isFinite(parsed) && parsed > 0 ? parsed : Date.now() - 1000;
     return {
