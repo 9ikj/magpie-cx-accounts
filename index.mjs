@@ -683,8 +683,12 @@ table{width:100%;border-collapse:collapse;font-size:13px;margin:12px 0}th,td{tex
   }
   function testResultPage(out, email) {
     const head = out.error ? `<p class="err">${escHtml(out.error)}</p>` : `<p class="ok">HTTP ${out.status} · ${out.elapsed_ms}ms</p>`;
+    const got = String(out.output || "").trim();
+    const has21 = /(^|[^0-9])21([^0-9]|$)/.test(got);
+    const verdict = out.error ? "" : (has21 ? `<span class="ok">✓ 与参考答案一致</span>` : `<span class="err">✗ 与参考答案不一致（可能降智）</span>`);
     const body = `<h1>测试结果</h1>${head}
       <p class="muted">账号：${escHtml(email)}${out.usage ? " · " + escHtml(out.usage) : ""}</p>
+      <p class="muted">参考答案：<b>21</b> ${verdict}</p>
       <pre>${escHtml(out.output || "(空)")}</pre>
       <p><a href="mark?email=${encodeURIComponent(email)}&action=degraded">标记为降智</a> · <a href="mark?email=${encodeURIComponent(email)}&action=invalid">标记为失效</a> · <a href="mark?email=${encodeURIComponent(email)}&action=active">标记为正常</a></p>
       <p><a href="./">← 返回</a></p>`;
