@@ -40,13 +40,7 @@
         <div class="row2">
           <label class="field"><span>账号</span><select id="acc">{{ACCOUNTS}}</select></label>
           <label class="field"><span>模型</span>
-            <select id="model">
-              <option>gpt-6.3-astra</option>
-              <option>gpt-6-sol</option>
-              <option selected>gpt-5.6-sol</option>
-              <option>gpt-5.6-luna</option>
-              <option>codex-auto-review</option>
-            </select>
+            <select id="model">{{MODELS}}</select>
           </label>
         </div>
         <label class="field"><span>思考等级</span>
@@ -58,6 +52,9 @@
       <div class="foot">CX 账号池 · v{{VERSION}}</div>
     </main>
     <script>
+      document.getElementById("acc").addEventListener("change", function () {
+        location.href = "/?email=" + encodeURIComponent(this.value);
+      });
       document.getElementById("f").addEventListener("submit", function (e) {
         e.preventDefault();
         var acc = document.getElementById("acc").value;

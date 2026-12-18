@@ -609,6 +609,24 @@ pre{white-space:pre-wrap;word-break:break-word;background:rgba(127,127,127,.12);
 table{width:100%;border-collapse:collapse;font-size:13px;margin:12px 0}th,td{text-align:left;padding:8px 10px;border-bottom:1px solid rgba(148,163,184,.35)}
 </style></head><body>${body}</body></html>`;
   }
+  const modelCache = new Map();
+  async function fetchModels(cred) {
+    const key = cred.email || cred.account_id;
+    const cached = modelCache.get(key);
+    if (cached && Date.now() - cached.at < 10 * 60 * 1000) return cached.slugs;
+    const url = `${MODELS_URL}?client_version=${encodeURIComponent(codexVer)}`;
+    const res = await fetchVia(url, {
+      headers: { authorization: "Bearer " + cred.access, "chatgpt-account-id": cred.account_id, ...clientHeaders, accept: "application/json" },
+    }, cred.proxy || runtime.proxy);
+    const text = await res.text();
+    if (res.status < 200 || res.status >= 300) throw new Error(`models HTTP ${res.status}`);
+    let items = [];
+    try { const j = JSON.parse(text); items = j.models || j.data || j.items || []; } catch { items = []; }
+    const slugs = items.map((m) => m.slug || m.id || m.model || m.name).filter(Boolean);
+    modelCache.set(key, { slugs, at: Date.now() });
+    return slugs;
+  }
+
   async function runCodexTest(cred, model, effort, question) {
     const start = Date.now();
     const body = {
@@ -639,6 +657,8 @@ table{width:100%;border-collapse:collapse;font-size:13px;margin:12px 0}th,td{tex
       return out;
     }
     let acc = "";
+    let doneText = "";
+    let completedText = "";
     for (const line of text.split("\n")) {
       const t = line.trim();
       if (!t.startsWith("data:")) continue;
@@ -647,10 +667,18 @@ table{width:100%;border-collapse:collapse;font-size:13px;margin:12px 0}th,td{tex
       try {
         const ev = JSON.parse(p);
         if (ev.type === "response.output_text.delta" && ev.delta) acc += ev.delta;
-        if (ev.type === "response.completed" && ev.response?.usage?.total_tokens) out.usage = "total_tokens=" + ev.response.usage.total_tokens;
+        if (ev.type === "response.output_text.done" && ev.text) doneText = doneText || ev.text;
+        if (ev.type === "response.completed") {
+          if (ev.response?.usage?.total_tokens) out.usage = "total_tokens=" + ev.response.usage.total_tokens;
+          // Some responses only deliver the answer in the final completed payload.
+          for (const item of ev.response?.output || []) {
+            if (item.type === "output_text" && item.text) completedText += item.text;
+            for (const c of item.content || []) if (c.type === "output_text" && c.text) completedText += c.text;
+          }
+        }
       } catch {}
     }
-    out.output = acc || text.slice(0, 2000);
+    out.output = acc || doneText || completedText || text.slice(0, 800);
     return out;
   }
   function testResultPage(out, email) {
@@ -666,13 +694,22 @@ table{width:100%;border-collapse:collapse;font-size:13px;margin:12px 0}th,td{tex
     const u = (req.url || "/").split("?")[0];
     const send = (code, type, body) => { res.writeHead(code, { "content-type": type }); res.end(body); };
     if (req.method === "GET" && (u === "/" || u === "/index.html")) {
-      try {
-        const html = fs.readFileSync(IQ_HTML_PATH, "utf8")
-          .replace("{{ACCOUNTS}}", (() => { const ms = readMagpieAccounts(); const list = ms.length ? ms : ledger.accounts; return list.map((e) => `<option value="${e.email}">${e.email}</option>`).join(""); })())
-          .replace("{{QUESTION}}", CANDY_Q)
-          .replace("{{VERSION}}", PLUGIN_VERSION);
-        send(200, "text/html; charset=utf-8", html);
-      } catch (e) { send(500, "text/plain; charset=utf-8", String(e?.message || e)); }
+      (async () => {
+        try {
+          const q = new URL(req.url || "/", `http://127.0.0.1:${pagePort}`).searchParams;
+          const email = String(q.get("email") || "").toLowerCase();
+          const cred = email ? (readMagpieAccounts().find((x) => x.email === email) || creds.get(email)) : null;
+          let models = [];
+          if (cred) { try { models = await fetchModels(cred); } catch {} }
+          if (!models.length) models = ["gpt-6.3-astra", "gpt-6-sol", "gpt-5.6-sol", "gpt-5.6-luna", "codex-auto-review"];
+          const html = fs.readFileSync(IQ_HTML_PATH, "utf8")
+            .replace("{{ACCOUNTS}}", (() => { const ms = readMagpieAccounts(); const list = ms.length ? ms : ledger.accounts; return list.map((e) => `<option value="${e.email}"${e.email === email ? " selected" : ""}>${e.email}</option>`).join(""); })())
+            .replace("{{MODELS}}", models.map((m) => `<option>${m}</option>`).join(""))
+            .replace("{{QUESTION}}", CANDY_Q)
+            .replace("{{VERSION}}", PLUGIN_VERSION);
+          send(200, "text/html; charset=utf-8", html);
+        } catch (e) { send(500, "text/plain; charset=utf-8", String(e?.message || e)); }
+      })();
       return;
     }
     if (req.method === "GET" && u === "/test") {
