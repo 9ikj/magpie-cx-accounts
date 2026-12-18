@@ -744,36 +744,13 @@ export const CxAccountsPlugin = async ({ client, magpie, directory }, pluginOpti
 
     auth: {
       provider: "cx",
-      methods: [
-        {
-          type: "oauth",
-          label: "从 CX 后台同步",
-          // magpie asks these before authorize (its own login flow), so the
-          // plugin can be set up without its page; answers land in `inputs`.
-          prompts: [
-            { type: "text", key: "backend", message: "cx-manager 后端地址", placeholder: "http://127.0.0.1:8787" },
-            { type: "password", key: "token", message: "分发令牌（cx_…）", placeholder: "cx_..." },
-            { type: "text", key: "want", message: "拉取数量（0 = 按后台剩余容量）", placeholder: "0" },
-          ],
-          async authorize(inputs = {}) {
-            const backend = String(inputs.backend || "").trim() || runtime.backend;
-            const token = String(inputs.token || "").trim() || runtime.token;
-            if (!backend || !token) {
-              return { type: "failed", error: "缺少后端地址或分发令牌：请填写后再试，或在「CX 账号池」页面里配置。" };
-            }
-            runtime.backend = backend;
-            runtime.token = token;
-            runtime.want = parseInt(inputs.want, 10) || runtime.want || 0;
-            saveState();
-            try {
-              const r = await pullAndRegister(backend, token, runtime.want);
-              return { type: "failed", error: `已同步：本地持有 ${r.local}/${r.max} 个账号（本次新增 ${r.count} 个）。此提示不是错误。` };
-            } catch (e) {
-              return { type: "failed", error: `同步失败：${e?.message || e}` };
-            }
-          },
-        },
-      ],
+      async action(getAuth, provider, { id }) {
+        if (id !== "sync") throw new Error("未知操作");
+        if (!runtime.backend || !runtime.token) throw new Error("尚未配置后端地址/令牌：请先在「CX 账号池」页填写并拉取一次");
+        const r = await pullAndRegister(runtime.backend, runtime.token, runtime.want);
+        const msg = `已同步：本地持有 ${r.local}/${r.max ?? "?"} 个账号（本次新增 ${r.count} 个）`;
+        return { message: msg, messages: { zh: msg } };
+      },
 
       async refresh(auth) {
         if (!auth?.refresh) throw new Error("cx account has no refresh token");
@@ -874,7 +851,12 @@ export const CxAccountsPlugin = async ({ client, magpie, directory }, pluginOpti
           };
           push(rl.primary_window);
           push(rl.secondary_window);
-          const out = { plan: j.plan_type || a.plan || "", user: a.accountId, windows };
+          const out = {
+            plan: j.plan_type || a.plan || "",
+            user: a.accountId,
+            windows,
+            actions: [{ id: "sync", label: "从后台同步", labels: { zh: "从后台同步" }, confirm: "从后台同步账号？", confirms: { zh: "从后台同步账号？" } }],
+          };
           // Credits the plan goes on with past its allowance, as the
           // official reader exposes them; and banked reset credits.
           const c = j.credits;
