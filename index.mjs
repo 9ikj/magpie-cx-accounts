@@ -489,6 +489,33 @@ export const CxAccountsPlugin = async ({ client, magpie, directory }, pluginOpti
   // and the ledger. The backend releases its slot on that report, so dropping
   // it here lets the next sync pull a replacement instead of the plugin
   // sitting on a dead account forever.
+  // Add a replacement BEFORE dropping, so the provider never ends up with zero
+  // accounts (which is what made magpie remove the provider during a swap).
+  // Single-account case: the replacement reuses the same key, so nothing is
+  // deleted at all. If there is nothing to replace with, keep the old entry so
+  // the provider is not emptied.
+  async function replaceAccount(a) {
+    const email = String(a?.accountId || "").toLowerCase();
+    const entry = ledger.accounts.find((e) => e.email === email);
+    if (!entry) return { count: 0, local: ledger.accounts.length, max: 0 };
+    const wasOnly = ledger.accounts.length === 1;
+    ledger.accounts = ledger.accounts.filter((e) => e.email !== email);
+    saveState();
+    const r = await replenish();
+    if (r && r.count > 0) {
+      // Replacement exists. For the single-account case the new account already
+      // overwrote the old "cx" key, so there is nothing left to delete.
+      if (!(wasOnly && entry.key === "cx")) {
+        try { if (client?.auth?.remove) await client.auth.remove({ path: { id: entry.key } }); } catch {}
+      }
+    } else {
+      // Nothing to replace with: restore the ledger so the provider is kept.
+      ledger.accounts.push(entry);
+      saveState();
+    }
+    return r;
+  }
+
   async function dropAccount(a) {
     const email = String(a?.accountId || "").toLowerCase();
     if (!email) return;
@@ -557,7 +584,7 @@ export const CxAccountsPlugin = async ({ client, magpie, directory }, pluginOpti
           const res = await fetchVia(url, { headers }, auth.proxy || runtime.proxy);
           if (res.status === 401 || res.status === 403) {
             await report(auth, "invalid", `models ${res.status}：令牌失效`);
-            await dropAccount(auth); scheduleReplenish();
+            await replaceAccount(auth);
             throw Object.assign(new Error(`cx models HTTP ${res.status}`), { signIn: "expired" });
           }
           if (!res.ok) throw new Error(`cx models HTTP ${res.status}`);
@@ -624,8 +651,7 @@ export const CxAccountsPlugin = async ({ client, magpie, directory }, pluginOpti
           const label = status === "degraded" ? "降智" : "失效";
           await report(a, status, "用户在 magpie 手动标记");
           await backendRelease(String(a?.accountId || "").toLowerCase());
-          await dropAccount(a);
-          const r = await replenish();
+          const r = await replaceAccount(a);
           const extra = r && r.count > 0 ? `，已自动补发 ${r.count} 个新账号` : "（暂无可补新账号）";
           const msg = `已上报为「${label}」并移除本地账号${extra}（本地 ${r?.local ?? ledger.accounts.length}/${r?.max ?? "?"}）。`;
           return { message: msg, messages: { zh: msg } };
@@ -645,7 +671,7 @@ export const CxAccountsPlugin = async ({ client, magpie, directory }, pluginOpti
         }, auth.proxy || runtime.proxy);
         if (res.status === 400 || res.status === 401) {
           await report(auth, "invalid", "refresh 被拒绝，需要重新登录");
-          await dropAccount(auth); scheduleReplenish();
+          await replaceAccount(auth);
           throw Object.assign(new Error("cx refresh refused"), { signIn: "expired" });
         }
         if (!res.ok) throw new Error(`cx refresh HTTP ${res.status}`);
@@ -693,11 +719,11 @@ export const CxAccountsPlugin = async ({ client, magpie, directory }, pluginOpti
           if (res.status === 401) {
             if (!(await isModelOnly401(res))) {
               await report(a, "invalid", "请求 401：令牌失效");
-              await dropAccount(a); scheduleReplenish();
+              await replaceAccount(a);
             }
           } else if (res.status === 403) {
             await report(a, "invalid", "请求 403：出口或账号受限");
-            await dropAccount(a); scheduleReplenish();
+            await replaceAccount(a);
           }
           return res;
         },
@@ -711,7 +737,7 @@ export const CxAccountsPlugin = async ({ client, magpie, directory }, pluginOpti
           }, a.proxy || runtime.proxy);
           if (res.status === 401) {
             await report(a, "invalid", "usage 401：令牌失效");
-            await dropAccount(a); scheduleReplenish();
+            await replaceAccount(a);
             return { plan: a.plan || "", signIn: "expired" };
           }
           if (!res.ok) return { plan: a.plan || "", error: `usage HTTP ${res.status}` };
