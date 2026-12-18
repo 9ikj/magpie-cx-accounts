@@ -609,6 +609,18 @@ pre{white-space:pre-wrap;word-break:break-word;background:rgba(127,127,127,.12);
 table{width:100%;border-collapse:collapse;font-size:13px;margin:12px 0}th,td{text-align:left;padding:8px 10px;border-bottom:1px solid rgba(148,163,184,.35)}
 </style></head><body>${body}</body></html>`;
   }
+  function readCacheModels() {
+    // Codex CLI's own cached catalog (models_cache.json) — a real model list even
+    // when the live catalog fetch fails or the account has no proxy.
+    try {
+      const j = JSON.parse(fs.readFileSync(path.join(os.homedir(), ".codex", "models_cache.json"), "utf8"));
+      const items = j.models || j.data || j.items || [];
+      return items.map((m) => m.slug || m.id || m.model || m.name).filter(Boolean);
+    } catch {
+      return [];
+    }
+  }
+
   const modelCache = new Map();
   async function fetchModels(cred) {
     const key = cred.email || cred.account_id;
@@ -622,7 +634,8 @@ table{width:100%;border-collapse:collapse;font-size:13px;margin:12px 0}th,td{tex
     if (res.status < 200 || res.status >= 300) throw new Error(`models HTTP ${res.status}`);
     let items = [];
     try { const j = JSON.parse(text); items = j.models || j.data || j.items || []; } catch { items = []; }
-    const slugs = items.map((m) => m.slug || m.id || m.model || m.name).filter(Boolean);
+    let slugs = items.map((m) => m.slug || m.id || m.model || m.name).filter(Boolean);
+    if (!slugs.length) slugs = readCacheModels();
     modelCache.set(key, { slugs, at: Date.now() });
     return slugs;
   }
@@ -668,6 +681,14 @@ table{width:100%;border-collapse:collapse;font-size:13px;margin:12px 0}th,td{tex
         const ev = JSON.parse(p);
         if (ev.type === "response.output_text.delta" && ev.delta) acc += ev.delta;
         if (ev.type === "response.output_text.done" && ev.text) doneText = doneText || ev.text;
+        if (ev.type === "response.failed") {
+          const err = ev.response?.error || ev.error || {};
+          out.error = `请求失败：${err.message || err.type || JSON.stringify(err).slice(0, 300)}`;
+        }
+        if (ev.type === "response.incomplete") {
+          const d = ev.response?.incomplete_details || ev.incomplete_details || {};
+          out.error = `响应不完整：${d.reason || d.message || JSON.stringify(d).slice(0, 200)}`;
+        }
         if (ev.type === "response.completed") {
           if (ev.response?.usage?.total_tokens) out.usage = "total_tokens=" + ev.response.usage.total_tokens;
           // Some responses only deliver the answer in the final completed payload.
@@ -678,7 +699,7 @@ table{width:100%;border-collapse:collapse;font-size:13px;margin:12px 0}th,td{tex
         }
       } catch {}
     }
-    out.output = acc || doneText || completedText || text.slice(0, 800);
+    out.output = acc || doneText || completedText || "";
     return out;
   }
   function testResultPage(out, email) {
@@ -701,13 +722,15 @@ table{width:100%;border-collapse:collapse;font-size:13px;margin:12px 0}th,td{tex
       (async () => {
         try {
           const q = new URL(req.url || "/", `http://127.0.0.1:${pagePort}`).searchParams;
-          const email = String(q.get("email") || "").toLowerCase();
-          const cred = email ? (readMagpieAccounts().find((x) => x.email === email) || creds.get(email)) : null;
+          const accountsNow = readMagpieAccounts().length ? readMagpieAccounts() : ledger.accounts;
+          const email = String(q.get("email") || accountsNow[0]?.email || "").toLowerCase();
+          const cred = email ? (accountsNow.find((x) => x.email === email) || creds.get(email)) : null;
           let models = [];
           if (cred) { try { models = await fetchModels(cred); } catch {} }
+          if (!models.length) models = readCacheModels();
           if (!models.length) models = ["gpt-6.3-astra", "gpt-6-sol", "gpt-5.6-sol", "gpt-5.6-luna", "codex-auto-review"];
           const html = fs.readFileSync(IQ_HTML_PATH, "utf8")
-            .replace("{{ACCOUNTS}}", (() => { const ms = readMagpieAccounts(); const list = ms.length ? ms : ledger.accounts; return list.map((e) => `<option value="${e.email}"${e.email === email ? " selected" : ""}>${e.email}</option>`).join(""); })())
+            .replace("{{ACCOUNTS}}", accountsNow.map((e) => `<option value="${e.email}"${e.email === email ? " selected" : ""}>${e.email}</option>`).join(""))
             .replace("{{MODELS}}", models.map((m) => `<option>${m}</option>`).join(""))
             .replace("{{QUESTION}}", CANDY_Q)
             .replace("{{VERSION}}", PLUGIN_VERSION);
