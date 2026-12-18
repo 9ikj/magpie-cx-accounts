@@ -238,6 +238,7 @@ export const CxAccountsPlugin = async ({ client, magpie, directory }, pluginOpti
     token: cfgOpt(pluginOptions, "token", "CX_TOKEN", ""),
     want: parseInt(cfgOpt(pluginOptions, "want", "CX_WANT", "0"), 10) || 0,
     proxy: cfgOpt(pluginOptions, "proxy", "CX_PROXY", ""),
+    paused: false,
   };
   const syncMs = () => {
     const n = parseInt(cfgOpt(pluginOptions, "syncMs", "CX_SYNC_MS", "60000"), 10);
@@ -294,6 +295,7 @@ export const CxAccountsPlugin = async ({ client, magpie, directory }, pluginOpti
   if (!runtime.backend && typeof saved.backend === "string") runtime.backend = saved.backend;
   if (!runtime.token && typeof saved.token === "string") runtime.token = saved.token;
   if (!runtime.want && Number(saved.want) > 0) runtime.want = Number(saved.want);
+  if (typeof saved.paused === "boolean") runtime.paused = saved.paused;
   function saveState() {
     try {
       fs.mkdirSync(path.dirname(stateFile), { recursive: true });
@@ -304,6 +306,7 @@ export const CxAccountsPlugin = async ({ client, magpie, directory }, pluginOpti
         backend: runtime.backend || "",
         token: runtime.token || "",
         want: runtime.want || 0,
+        paused: !!runtime.paused,
       }, null, 0));
       fs.renameSync(tmp, stateFile);
       try { fs.chmodSync(stateFile, 0o600); } catch {} // best effort (POSIX)
@@ -433,6 +436,7 @@ export const CxAccountsPlugin = async ({ client, magpie, directory }, pluginOpti
   }
 
   async function sync() {
+    if (runtime.paused) return;
     if (!runtime.backend || !runtime.token) return;
     try {
       const r = await pullAndRegister(runtime.backend, runtime.token, runtime.want);
@@ -520,6 +524,7 @@ export const CxAccountsPlugin = async ({ client, magpie, directory }, pluginOpti
       removed++;
     }
     ledger.accounts = [];
+    runtime.paused = true; // keep it empty after a reset until the user re-enables auto-pull
     saveState();
     return removed;
   }
@@ -549,8 +554,12 @@ export const CxAccountsPlugin = async ({ client, magpie, directory }, pluginOpti
     if (req.method === "GET" && (u === "/" || u === "/index.html" || u === "/app.html")) {
       try {
         let html = fs.readFileSync(APP_HTML_PATH, "utf8");
+        const autoHtml = runtime.paused
+          ? '自动拉取：<b class="err">已暂停</b> · <a href="auto?on=1">开启</a>'
+          : '自动拉取：<b class="ok">已开启</b> · <a href="auto?on=0">暂停</a>';
         html = html
           .replace(/\{\{HELD\}\}/g, String(ledger.accounts.length))
+          .replace(/\{\{AUTO\}\}/g, autoHtml)
           .replace(/\{\{VERSION\}\}/g, PLUGIN_VERSION)
           .replace(/\{\{PROXY_ATTR\}\}/g, escHtml(runtime.proxy || ""));
         res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
@@ -603,8 +612,16 @@ export const CxAccountsPlugin = async ({ client, magpie, directory }, pluginOpti
         let n = 0;
         try { n = await resetLocal(); } catch {}
         res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
-        res.end(htmlDoc("重置本地持有", `<h1>已重置本地持有</h1><p class="ok">已移除 ${n} 个本地账号</p><p><a href="./">← 返回</a></p>`));
+        res.end(htmlDoc("重置本地持有", `<h1>已重置本地持有</h1><p class="ok">已移除 ${n} 个本地账号，并已暂停自动拉取（本地将保持为空）。</p><p class="muted">如需自动补号，返回后点「开启」。</p><p><a href="./">← 返回</a></p>`));
       })();
+      return;
+    }
+    if (req.method === "GET" && u === "/auto") {
+      const q = new URL(req.url || "/", ownOrigin).searchParams;
+      runtime.paused = q.get("on") !== "1";
+      saveState();
+      res.writeHead(302, { Location: "./" });
+      res.end();
       return;
     }
     if (req.method === "POST" && u.startsWith("/reset")) {

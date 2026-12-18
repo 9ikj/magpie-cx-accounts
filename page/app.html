@@ -41,6 +41,7 @@
       button.ghost{padding:8px 14px;border:1px solid var(--border);border-radius:9px;background:var(--card);color:var(--fg);font:inherit;cursor:pointer}
       .status{color:var(--muted);font-size:13px}
       .status.ok{color:var(--ok)} .status.err{color:var(--err)}
+      .ok{color:var(--ok)} .err{color:var(--err)}
       .heldbar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:14px 0}
       .foot{margin-top:18px;color:var(--muted);font-size:12px;text-align:center}
     </style>
@@ -67,7 +68,7 @@
         <div class="actions"><button class="primary" id="pull" type="submit">拉取账号</button><span id="status" class="status" role="status"></span></div>
       </form>
 
-      <div class="heldbar"><span id="held" class="status">本地已持有 {{HELD}} 个</span><button type="button" id="reset" class="ghost">重置本地持有</button></div>
+      <div class="heldbar"><span id="held" class="status">本地已持有 {{HELD}} 个</span><span style="font-size:12px;color:var(--muted)">{{AUTO}}</span><button type="button" id="reset" class="ghost">重置本地持有</button></div>
 
       <div class="foot">CX 账号池 · v{{VERSION}} · 本地服务 <span id="svc"></span></div>
     </main>
