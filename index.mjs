@@ -1,31 +1,13 @@
-// magpie-cx-accounts — an OpenCode / magpie provider plugin, with its own page.
+// magpie-cx-accounts — an OpenCode / magpie provider plugin.
 //
-// Provider side: pulls Codex accounts from a cx-manager backend (by
-// distribution token), registers each as a saved account for the `cx`
-// provider so magpie rotates between them, proxies requests to the ChatGPT
-// Codex backend with the selected account's token, lists the models each
-// account really has (from the Codex backend's own /models catalog), reports
-// each account's 5h / 7d allowance, and reports degraded / invalid accounts
-// back.
-//
-// Page side: the plugin ships a page (magpie.page → page/index.html). The page
-// is a small form: fill in the backend URL + distribution token + how many to
-// pull, press 拉取账号. It talks to a local HTTP service this module runs
-// (magpie.page.service) which does the pull and registers the accounts.
-//
-// Local cap: the number of accounts this plugin keeps in magpie never exceeds
-// the token's max_accounts. It is enforced twice:
-//   - the backend assigns at most max_accounts per token (atomically), and
-//   - this plugin keeps a persisted ledger of the accounts it registered and
-//     stops at max_accounts (so a backend reset or a second run can't push the
-//     local count over the limit).
-//
-// Configuration (plugin options from plugins.json — set with
-// `magpie plugin options magpie-cx-accounts '{"backend": …, "token": …}'` —
-// or env), for the background sync:
-//   backend / CX_BACKEND_URL, token / CX_TOKEN, want / CX_WANT,
-//   syncMs / CX_SYNC_MS (default 60000), proxy / CX_PROXY
-//   CX_STATE_FILE  ledger path (default <magpie config dir>/plugin-data/magpie-cx-accounts/ledger.json)
+// Native sign-in (magpie's own login UI, no separate page): enter the
+// cx-manager backend address and a distribution token in Providers → CX 账号池
+// → 登录并拉取. authorize() restores every account already bound to that token
+// on the backend, tops up to the token's max_accounts, registers the extras as
+// additional magpie accounts (id / id#hash), and returns the first one as a
+// successful OAuth sign-in. Requests go to the ChatGPT Codex backend with the
+// selected account's token; usage reports 5h/7d; degraded / invalid accounts
+// are reported back and replaced. No magpie.page, no local HTTP page service.
 
 import http from "node:http";
 import fs from "node:fs";
@@ -38,11 +20,7 @@ const CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann";
 const CODEX_BASE = "https://chatgpt.com/backend-api/codex";
 const MODELS_URL = CODEX_BASE + "/models"; // the catalog the Codex CLI itself reads
 const USAGE_URL = "https://chatgpt.com/backend-api/wham/usage";
-const PAGE_SERVICE_PORT = 39471; // overridable via the plugin option "port"
-
-const PAGE_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "page");
-const APP_HTML_PATH = path.join(PAGE_DIR, "app.html");
-const PKG_PATH = path.join(PAGE_DIR, "..", "package.json");
+const PKG_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), "package.json");
 
 // The plugin's own version, reported by /state and /health and shown in the
 // page footer, so the user can tell whether the page is served by the
@@ -145,58 +123,6 @@ function fetchVia(url, init, proxy) {
   return fetch(url, init);
 }
 
-// ---- tiny HTML rendering for the navigation-based page ----
-function escHtml(s) {
-  return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-}
-function pct(v) {
-  const u = Math.max(0, Math.min(100, Number(v) || 0));
-  return u.toFixed(0) + "%";
-}
-function htmlDoc(title, body) {
-  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${escHtml(title)}</title>
-<style>
-:root{color-scheme:light dark}
-body{margin:0;font-family:ui-sans-serif,system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:#f8fafc;color:#0f172a;padding:22px;font-size:14px;line-height:1.5}
-@media (prefers-color-scheme: dark){body{background:#0f172a;color:#e5e7eb}}
-h1{font-size:18px;margin:0 0 12px}
-a{color:#4f74f5}
-.ok{color:#16a34a}@media (prefers-color-scheme: dark){.ok{color:#34d399}}
-.err{color:#dc2626}@media (prefers-color-scheme: dark){.err{color:#f87171}}
-.muted{opacity:.7;font-size:12px}
-table{width:100%;border-collapse:collapse;font-size:13px;margin:12px 0}
-th,td{text-align:left;padding:8px 10px;border-bottom:1px solid rgba(148,163,184,.35)}
-th{opacity:.7;font-weight:600;font-size:12px;text-transform:uppercase;letter-spacing:.03em}
-</style></head><body>${body}</body></html>`;
-}
-function resultsHtml(r) {
-  let b = `<h1>拉取结果</h1>`;
-  if (r && r.error) {
-    b += `<p class="err">失败：${escHtml(r.error)}</p>`;
-  } else {
-    const local = r?.local ?? "?";
-    const max = r?.max ?? "?";
-    if (r?.capped && (r?.count || 0) === 0) {
-      b += `<p class="err">已达本地上限：${local} / ${max}，无法继续拉取。可返回点「重置本地持有」，或在后台把该令牌的「最多账号」调大。</p>`;
-    } else {
-      b += `<p class="ok">已拉取 ${r?.count ?? 0} 个账号（本地 ${local}/${max}）</p>`;
-    }
-    const rows = r?.accounts || [];
-    if (rows.length) {
-      b += `<table><thead><tr><th>邮箱</th><th>套餐</th><th>5H</th><th>7D</th></tr></thead><tbody>` +
-        rows.map((a) => `<tr><td>${escHtml(a.email)}</td><td>${escHtml(a.plan || "—")}</td><td>${pct(a.quota_5h)}</td><td>${pct(a.quota_7d)}</td></tr>`).join("") +
-        `</tbody></table>`;
-    } else if (!r?.capped) {
-      b += `<p class="muted">没有拉到新账号（可能都在使用中或已达上限）。</p>`;
-    }
-  }
-  b += `<p><a href="./">← 返回</a></p>`;
-  return htmlDoc("拉取结果", b);
-}
-
-// jwtExpMs is the exp claim of a JWT, in ms, 0 when it has none: the token
-// endpoint doesn't always say expires_in, and codex-rs takes the expiry
-// from the access token itself.
 function jwtExpMs(token) {
   try {
     const p = JSON.parse(Buffer.from(String(token).split(".")[1], "base64url").toString());
@@ -214,8 +140,6 @@ async function isModelOnly401(res) {
 }
 
 export const CxAccountsPlugin = async ({ client, magpie, directory }, pluginOptions = {}) => {
-  const pagePort = Number(pluginOptions?.port) || PAGE_SERVICE_PORT;
-
   // The ledger lives in magpie's config folder (the documented place for a
   // plugin's files), under plugin-data/ as community plugins do. The old
   // ~/.magpie-cx-accounts.json is migrated on first run.
@@ -435,8 +359,55 @@ export const CxAccountsPlugin = async ({ client, magpie, directory }, pluginOpti
     });
   }
 
+  async function backendBound(backend, token) {
+    const base = String(backend || "").replace(/\/+$/, "");
+    const res = await fetch(base + "/api/plugin/accounts", { headers: { "x-cx-token": token } });
+    const text = await res.text();
+    let data = {};
+    try { data = text ? JSON.parse(text) : {}; } catch { data = { raw: text }; }
+    if (!res.ok) throw new Error(`后台 /accounts ${res.status}: ${data.error || text}`);
+    return data.accounts || [];
+  }
+
+  // Restore every account already bound to the token, top up to its limit,
+  // register the extras under deterministic keys, and return the first one as
+  // the sign-in result (magpie saves that one itself).
+  async function signInAndRegister(backend, token) {
+    const topped = await backendPull(backend, token, 0);
+    const bound = await backendBound(backend, token);
+    const byEmail = new Map();
+    for (const a of [...bound, ...topped]) {
+      const email = String(a.email || "").toLowerCase();
+      if (email) byEmail.set(email, a);
+    }
+    const accounts = [...byEmail.values()];
+    if (!accounts.length) throw new Error("没有可拉取的账号：该令牌已达上限，或后台暂无可分发账号");
+    const [first, ...rest] = accounts;
+    const me = await backendMe(backend, token).catch(() => null);
+    const max = Number(me?.token?.max_accounts) || accounts.length;
+    await register(rest, max);
+    const email = String(first.email || "").toLowerCase();
+    if (!ledger.accounts.some((e) => e.email === email) && ledger.accounts.length < max) {
+      ledger.accounts.push({ key: keyForEmail(email, ledger.accounts.length === 0), email });
+      saveState();
+    }
+    const parsed = Date.parse(first.expires_at);
+    const expires = Number.isFinite(parsed) && parsed > 0 ? parsed : Date.now() - 1000;
+    return {
+      type: "success",
+      access: first.access_token,
+      refresh: first.refresh_token,
+      expires,
+      accountId: email,
+      id_token: first.id_token,
+      cx_id: first.id,
+      account_id: first.account_id,
+      plan: first.plan_type,
+      proxy: first.proxy_url || "",
+    };
+  }
+
   async function sync() {
-    if (runtime.paused) return;
     if (!runtime.backend || !runtime.token) return;
     try {
       const r = await pullAndRegister(runtime.backend, runtime.token, runtime.want);
@@ -535,157 +506,6 @@ export const CxAccountsPlugin = async ({ client, magpie, directory }, pluginOpti
     });
   }
 
-  // ---- local page service (magpie.page.service) ----
-  // The page is served by this service itself (the iframe navigates to it),
-  // so every request it makes is same-origin and needs no CORS. The wildcard
-  // CORS headers this server once sent only let any website in the user's
-  // browser read /state (emails) and POST /reset (releases every account):
-  // they are gone, and a request carrying a foreign Origin is refused.
-  const ownOrigin = `http://127.0.0.1:${pagePort}`;
-  const server = http.createServer((req, res) => {
-    const origin = req.headers.origin;
-    if (typeof origin === "string" && origin !== "null" && origin !== ownOrigin) {
-      res.writeHead(403, { "content-type": "text/plain; charset=utf-8" });
-      res.end("forbidden");
-      return;
-    }
-    // CORS + Private-Network-Access: the sandboxed iframe is an opaque origin,
-    // so a same-URL fetch from it is still "cross-origin" to the browser.
-    res.setHeader("Access-Control-Allow-Origin", "*");
-    res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
-    res.setHeader("Access-Control-Allow-Headers", "content-type");
-    res.setHeader("Access-Control-Allow-Private-Network", "true");
-    if (req.method === "OPTIONS") { res.writeHead(204); res.end(); return; }
-    const u = (req.url || "/").split("?")[0];
-    if (req.method === "GET" && (u === "/" || u === "/index.html" || u === "/app.html")) {
-      try {
-        let html = fs.readFileSync(APP_HTML_PATH, "utf8");
-        const autoHtml = runtime.paused
-          ? '自动拉取：<b class="err">已暂停</b> · <a href="auto?on=1">开启</a>'
-          : '自动拉取：<b class="ok">已开启</b> · <a href="auto?on=0">暂停</a>';
-        html = html
-          .replace(/\{\{HELD\}\}/g, String(ledger.accounts.length))
-          .replace(/\{\{AUTO\}\}/g, autoHtml)
-          .replace(/\{\{VERSION\}\}/g, PLUGIN_VERSION)
-          .replace(/\{\{PROXY_ATTR\}\}/g, escHtml(runtime.proxy || ""));
-        res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
-        res.end(html);
-      } catch (e) {
-        res.writeHead(500, { "content-type": "text/plain; charset=utf-8" });
-        res.end("app.html missing: " + (e?.message || e));
-      }
-      return;
-    }
-    if (req.method === "GET" && u === "/health") {
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ ok: true, local: ledger.accounts.length, version: PLUGIN_VERSION }));
-      return;
-    }
-    if (req.method === "GET" && u === "/state") {
-      (async () => {
-        let max = null;
-        if (runtime.backend && runtime.token) {
-          try { const me = await backendMe(runtime.backend, runtime.token); max = Number(me?.token?.max_accounts) || null; } catch {}
-        }
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ local: ledger.accounts.length, max, accounts: ledger.accounts.map((e) => e.email), proxy: runtime.proxy || "", version: PLUGIN_VERSION }));
-      })();
-      return;
-    }
-    if (req.method === "GET" && u === "/pull") {
-      (async () => {
-        let r;
-        try {
-          const q = new URL(req.url || "/", ownOrigin).searchParams;
-          const backend = String(q.get("backend") || runtime.backend || "").trim();
-          const token = String(q.get("token") || runtime.token || "").trim();
-          const want = parseInt(q.get("want") || "0", 10) || 0;
-          const proxy = String(q.get("proxy") ?? runtime.proxy ?? "").trim();
-          if (!backend || !token) throw new Error("缺少后端地址或分发令牌");
-          runtime.backend = backend; runtime.token = token; runtime.want = want; runtime.proxy = proxy;
-          saveState();
-          r = await pullAndRegister(backend, token, want);
-        } catch (e) {
-          r = { error: String(e?.message || e) };
-        }
-        res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
-        res.end(resultsHtml(r));
-      })();
-      return;
-    }
-    if (req.method === "GET" && u === "/reset") {
-      (async () => {
-        let n = 0;
-        try { n = await resetLocal(); } catch {}
-        res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
-        res.end(htmlDoc("重置本地持有", `<h1>已重置本地持有</h1><p class="ok">已移除 ${n} 个本地账号，并已暂停自动拉取（本地将保持为空）。</p><p class="muted">如需自动补号，返回后点「开启」。</p><p><a href="./">← 返回</a></p>`));
-      })();
-      return;
-    }
-    if (req.method === "GET" && u === "/auto") {
-      const q = new URL(req.url || "/", ownOrigin).searchParams;
-      runtime.paused = q.get("on") !== "1";
-      saveState();
-      res.writeHead(302, { Location: "./" });
-      res.end();
-      return;
-    }
-    if (req.method === "POST" && u.startsWith("/reset")) {
-      (async () => {
-        try {
-          const n = await resetLocal();
-          res.writeHead(200, { "content-type": "application/json" });
-          res.end(JSON.stringify({ removed: n, local: ledger.accounts.length }));
-        } catch (e) {
-          res.writeHead(500, { "content-type": "application/json" });
-          res.end(JSON.stringify({ error: String(e?.message || e) }));
-        }
-      })();
-      return;
-    }
-    if (req.method === "POST" && u.startsWith("/pull")) {
-      let raw = "";
-      req.on("data", (c) => (raw += c));
-      req.on("end", async () => {
-        const json = (code, obj) => { res.writeHead(code, { "content-type": "application/json" }); res.end(JSON.stringify(obj)); };
-        try {
-          const j = raw ? JSON.parse(raw) : {};
-          const backend = String(j.backend || runtime.backend || "").trim();
-          const token = String(j.token || runtime.token || "").trim();
-          const want = parseInt(j.want, 10) || 0;
-          if (!backend || !token) return json(400, { error: "缺少后端地址或分发令牌" });
-          runtime.backend = backend; runtime.token = token; runtime.want = want;
-          runtime.proxy = String(j.proxy ?? runtime.proxy ?? "").trim();
-          saveState();
-          const r = await pullAndRegister(backend, token, want);
-          return json(200, r);
-        } catch (e) {
-          return json(500, { error: String(e?.message || e) });
-        }
-      });
-      return;
-    }
-    res.writeHead(404); res.end("not found");
-  });
-
-  let listening = false;
-  const listen = (attempt = 0) => {
-    server.once("error", (e) => {
-      if ((e?.code === "EADDRINUSE" || e?.code === "EACCES") && attempt < 300) {
-        // After an update, magpie keeps the old plugin host alive while a
-        // reply finishes streaming, and its page service still holds the
-        // port. Keep retrying (500ms at first, then every 2s — about 9
-        // minutes) so this host takes the page over once the port frees,
-        // instead of giving up after 5 seconds and leaving the old page up.
-        setTimeout(() => listen(attempt + 1), attempt < 30 ? 500 : 2000);
-      } else {
-        log("error", `cx page service: ${e?.message || e}`);
-      }
-    });
-    server.listen(pagePort, "127.0.0.1", () => { listening = true; });
-  };
-  listen();
-
   if (runtime.backend && runtime.token) void sync();
   const intervalMs = syncMs();
   let timer = null;
@@ -744,6 +564,30 @@ export const CxAccountsPlugin = async ({ client, magpie, directory }, pluginOpti
 
     auth: {
       provider: "cx",
+      methods: [
+        {
+          type: "oauth",
+          label: "登录并拉取（cx-manager）",
+          labels: { zh: "登录并拉取（cx-manager）" },
+          prompts: [
+            { type: "text", key: "backend", message: "cx-manager 后端地址", placeholder: "http://127.0.0.1:8787" },
+            { type: "password", key: "token", message: "分发令牌（cx_…）", placeholder: "cx_..." },
+            { type: "text", key: "proxy", message: "默认代理（可选）", placeholder: "http://127.0.0.1:7890" },
+            { type: "text", key: "want", message: "拉取数量（0 = 按后台剩余容量）", placeholder: "0" },
+          ],
+          async authorize(inputs = {}) {
+            const backend = String(inputs.backend || runtime.backend || "").trim();
+            const token = String(inputs.token || runtime.token || "").trim();
+            const want = parseInt(inputs.want, 10) || runtime.want || 0;
+            if (!backend || !token) return { type: "failed", error: "缺少后端地址或分发令牌" };
+            runtime.backend = backend; runtime.token = token; runtime.want = want;
+            runtime.proxy = String(inputs.proxy ?? runtime.proxy ?? "").trim();
+            saveState();
+            try { return await signInAndRegister(backend, token); }
+            catch (e) { return { type: "failed", error: String(e?.message || e) }; }
+          },
+        },
+      ],
       async action(getAuth, provider, { id }) {
         if (id !== "sync") throw new Error("未知操作");
         if (!runtime.backend || !runtime.token) throw new Error("尚未配置后端地址/令牌：请先在「CX 账号池」页填写并拉取一次");
@@ -875,7 +719,6 @@ export const CxAccountsPlugin = async ({ client, magpie, directory }, pluginOpti
 
     dispose: () => {
       if (timer) clearInterval(timer);
-      if (listening) { try { server.close(); } catch {} }
     },
   };
 };

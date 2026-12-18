@@ -1,6 +1,6 @@
 {
   "name": "magpie-cx-accounts",
-  "version": "0.3.7",
+  "version": "0.4.0",
   "description": "Pull Codex accounts from a cx-manager backend and rotate them in magpie; report degraded / invalid accounts back.",
   "type": "module",
   "main": "./index.mjs",
@@ -9,7 +9,6 @@
   },
   "files": [
     "index.mjs",
-    "page/",
     "bin/",
     "README.md"
   ],
@@ -30,13 +29,6 @@
     "maxConcurrency": 4,
     "providers": [
       "cx"
-    ],
-    "page": {
-      "title": "CX 账号池",
-      "titles": { "zh": "CX 账号池" },
-      "file": "page/index.html",
-      "icon": "page/icon.svg",
-      "service": { "port": 39471, "option": "port" }
-    }
+    ]
   }
 }
