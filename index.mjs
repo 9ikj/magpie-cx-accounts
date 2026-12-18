@@ -150,6 +150,28 @@ export const CxAccountsPlugin = async ({ client, magpie, directory }, pluginOpti
   const stateDir = path.join(String(directory || os.homedir()), "plugin-data", "magpie-cx-accounts");
   const stateFile = process.env.CX_STATE_FILE || path.join(stateDir, "ledger.json");
   const legacyStateFile = path.join(os.homedir(), ".magpie-cx-accounts.json");
+  // The authoritative "logged-in" list is magpie's own plugin-auth.json, not our
+  // ledger — they can drift. Read it for the IQ page's options + test creds.
+  const authPath = path.join(String(directory || path.join(os.homedir(), ".config", "magpie")), "plugin-auth.json");
+  function readMagpieAccounts() {
+    try {
+      const j = JSON.parse(fs.readFileSync(authPath, "utf8"));
+      return Object.entries(j)
+        .filter(([k]) => k === "cx" || k.startsWith("cx#"))
+        .map(([k, v]) => ({
+          key: k,
+          email: String(v.accountId || v.metadata?.email || v.email || "").toLowerCase(),
+          access: v.access || "",
+          refresh: v.refresh || "",
+          account_id: v.account_id || v.accountId || "",
+          proxy: v.proxy || "",
+        }))
+        .filter((x) => x.email);
+    } catch {
+      return [];
+    }
+  }
+
   if (stateFile !== process.env.CX_STATE_FILE) {
     try { fs.readFileSync(stateFile); } catch {
       try {
@@ -646,7 +668,7 @@ table{width:100%;border-collapse:collapse;font-size:13px;margin:12px 0}th,td{tex
     if (req.method === "GET" && (u === "/" || u === "/index.html")) {
       try {
         const html = fs.readFileSync(IQ_HTML_PATH, "utf8")
-          .replace("{{ACCOUNTS}}", ledger.accounts.map((e) => `<option value="${e.email}">${e.email}</option>`).join(""))
+          .replace("{{ACCOUNTS}}", (() => { const ms = readMagpieAccounts(); const list = ms.length ? ms : ledger.accounts; return list.map((e) => `<option value="${e.email}">${e.email}</option>`).join(""); })())
           .replace("{{QUESTION}}", CANDY_Q)
           .replace("{{VERSION}}", PLUGIN_VERSION);
         send(200, "text/html; charset=utf-8", html);
@@ -663,7 +685,7 @@ table{width:100%;border-collapse:collapse;font-size:13px;margin:12px 0}th,td{tex
           const model = q.get("model") || "gpt-5.6-sol";
           const effort = q.get("effort") || "high";
           const question = q.get("q") || CANDY_Q;
-          const cred = creds.get(email);
+          const cred = readMagpieAccounts().find((x) => x.email === email) || creds.get(email);
           if (!cred) throw new Error("没有找到该账号凭据，请先登录拉取账号");
           out = await runCodexTest(cred, model, effort, question);
         } catch (e) {
