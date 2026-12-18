@@ -583,8 +583,15 @@ export const CxAccountsPlugin = async ({ client, magpie, directory }, pluginOpti
             runtime.backend = backend; runtime.token = token; runtime.want = want;
             runtime.proxy = String(inputs.proxy ?? runtime.proxy ?? "").trim();
             saveState();
-            try { return await signInAndRegister(backend, token); }
-            catch (e) { return { type: "failed", error: String(e?.message || e) }; }
+            return {
+              url: "",
+              instructions: "正在从 cx-manager 拉取账号…",
+              method: "auto",
+              callback: async () => {
+                try { return await signInAndRegister(backend, token); }
+                catch (e) { return { type: "failed", error: String(e?.message || e) }; }
+              },
+            };
           },
         },
       ],
