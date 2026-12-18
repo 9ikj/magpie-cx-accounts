@@ -596,11 +596,23 @@ export const CxAccountsPlugin = async ({ client, magpie, directory }, pluginOpti
         },
       ],
       async action(getAuth, provider, { id }) {
-        if (id !== "sync") throw new Error("未知操作");
-        if (!runtime.backend || !runtime.token) throw new Error("尚未配置后端地址/令牌：请先在「CX 账号池」页填写并拉取一次");
-        const r = await pullAndRegister(runtime.backend, runtime.token, runtime.want);
-        const msg = `已同步：本地持有 ${r.local}/${r.max ?? "?"} 个账号（本次新增 ${r.count} 个）`;
-        return { message: msg, messages: { zh: msg } };
+        if (id === "sync") {
+          if (!runtime.backend || !runtime.token) throw new Error("尚未配置后端地址/令牌：请先在「CX 账号池」页填写并拉取一次");
+          const r = await pullAndRegister(runtime.backend, runtime.token, runtime.want);
+          const msg = `已同步：本地持有 ${r.local}/${r.max ?? "?"} 个账号（本次新增 ${r.count} 个）`;
+          return { message: msg, messages: { zh: msg } };
+        }
+        if (id === "mark-degraded" || id === "mark-invalid") {
+          const a = await getAuth();
+          const status = id === "mark-degraded" ? "degraded" : "invalid";
+          const label = status === "degraded" ? "降智" : "失效";
+          await report(a, status, "用户在 magpie 手动标记");
+          await backendRelease(String(a?.accountId || "").toLowerCase());
+          await dropAccount(a);
+          const msg = `已上报为「${label}」并从本地移除；后台不再分发该号，下次同步自动补新号。`;
+          return { message: msg, messages: { zh: msg } };
+        }
+        throw new Error("未知操作");
       },
 
       async refresh(auth) {
@@ -706,7 +718,11 @@ export const CxAccountsPlugin = async ({ client, magpie, directory }, pluginOpti
             plan: j.plan_type || a.plan || "",
             user: a.accountId,
             windows,
-            actions: [{ id: "sync", label: "从后台同步", labels: { zh: "从后台同步" }, confirm: "从后台同步账号？", confirms: { zh: "从后台同步账号？" } }],
+            actions: [
+              { id: "sync", label: "从后台同步", labels: { zh: "从后台同步" }, confirm: "从后台同步账号？", confirms: { zh: "从后台同步账号？" } },
+              { id: "mark-degraded", label: "标记降智", labels: { zh: "标记降智" }, confirm: "标记为降智？后台将不再分发该号", confirms: { zh: "标记为降智？后台将不再分发该号" } },
+              { id: "mark-invalid", label: "标记失效", labels: { zh: "标记失效" }, confirm: "标记为失效？后台将不再分发该号", confirms: { zh: "标记为失效？后台将不再分发该号" } },
+            ],
           };
           // Credits the plan goes on with past its allowance, as the
           // official reader exposes them; and banked reset credits.
