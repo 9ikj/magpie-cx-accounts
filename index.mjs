@@ -145,6 +145,55 @@ function fetchVia(url, init, proxy) {
   return fetch(url, init);
 }
 
+// ---- tiny HTML rendering for the navigation-based page ----
+function escHtml(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+function pct(v) {
+  const u = Math.max(0, Math.min(100, Number(v) || 0));
+  return u.toFixed(0) + "%";
+}
+function htmlDoc(title, body) {
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${escHtml(title)}</title>
+<style>
+:root{color-scheme:light dark}
+body{margin:0;font-family:ui-sans-serif,system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:#f8fafc;color:#0f172a;padding:22px;font-size:14px;line-height:1.5}
+@media (prefers-color-scheme: dark){body{background:#0f172a;color:#e5e7eb}}
+h1{font-size:18px;margin:0 0 12px}
+a{color:#4f74f5}
+.ok{color:#16a34a}@media (prefers-color-scheme: dark){.ok{color:#34d399}}
+.err{color:#dc2626}@media (prefers-color-scheme: dark){.err{color:#f87171}}
+.muted{opacity:.7;font-size:12px}
+table{width:100%;border-collapse:collapse;font-size:13px;margin:12px 0}
+th,td{text-align:left;padding:8px 10px;border-bottom:1px solid rgba(148,163,184,.35)}
+th{opacity:.7;font-weight:600;font-size:12px;text-transform:uppercase;letter-spacing:.03em}
+</style></head><body>${body}</body></html>`;
+}
+function resultsHtml(r) {
+  let b = `<h1>拉取结果</h1>`;
+  if (r && r.error) {
+    b += `<p class="err">失败：${escHtml(r.error)}</p>`;
+  } else {
+    const local = r?.local ?? "?";
+    const max = r?.max ?? "?";
+    if (r?.capped && (r?.count || 0) === 0) {
+      b += `<p class="err">已达本地上限：${local} / ${max}，无法继续拉取。可返回点「重置本地持有」，或在后台把该令牌的「最多账号」调大。</p>`;
+    } else {
+      b += `<p class="ok">已拉取 ${r?.count ?? 0} 个账号（本地 ${local}/${max}）</p>`;
+    }
+    const rows = r?.accounts || [];
+    if (rows.length) {
+      b += `<table><thead><tr><th>邮箱</th><th>套餐</th><th>5H</th><th>7D</th></tr></thead><tbody>` +
+        rows.map((a) => `<tr><td>${escHtml(a.email)}</td><td>${escHtml(a.plan || "—")}</td><td>${pct(a.quota_5h)}</td><td>${pct(a.quota_7d)}</td></tr>`).join("") +
+        `</tbody></table>`;
+    } else if (!r?.capped) {
+      b += `<p class="muted">没有拉到新账号（可能都在使用中或已达上限）。</p>`;
+    }
+  }
+  b += `<p><a href="./">← 返回</a></p>`;
+  return htmlDoc("拉取结果", b);
+}
+
 // jwtExpMs is the exp claim of a JWT, in ms, 0 when it has none: the token
 // endpoint doesn't always say expires_in, and codex-rs takes the expiry
 // from the access token itself.
@@ -489,10 +538,21 @@ export const CxAccountsPlugin = async ({ client, magpie, directory }, pluginOpti
       res.end("forbidden");
       return;
     }
+    // CORS + Private-Network-Access: the sandboxed iframe is an opaque origin,
+    // so a same-URL fetch from it is still "cross-origin" to the browser.
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "content-type");
+    res.setHeader("Access-Control-Allow-Private-Network", "true");
+    if (req.method === "OPTIONS") { res.writeHead(204); res.end(); return; }
     const u = (req.url || "/").split("?")[0];
     if (req.method === "GET" && (u === "/" || u === "/index.html" || u === "/app.html")) {
       try {
-        const html = fs.readFileSync(APP_HTML_PATH, "utf8");
+        let html = fs.readFileSync(APP_HTML_PATH, "utf8");
+        html = html
+          .replace(/\{\{HELD\}\}/g, String(ledger.accounts.length))
+          .replace(/\{\{VERSION\}\}/g, PLUGIN_VERSION)
+          .replace(/\{\{PROXY_ATTR\}\}/g, escHtml(runtime.proxy || ""));
         res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
         res.end(html);
       } catch (e) {
@@ -514,6 +574,36 @@ export const CxAccountsPlugin = async ({ client, magpie, directory }, pluginOpti
         }
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify({ local: ledger.accounts.length, max, accounts: ledger.accounts.map((e) => e.email), proxy: runtime.proxy || "", version: PLUGIN_VERSION }));
+      })();
+      return;
+    }
+    if (req.method === "GET" && u === "/pull") {
+      (async () => {
+        let r;
+        try {
+          const q = new URL(req.url || "/", ownOrigin).searchParams;
+          const backend = String(q.get("backend") || runtime.backend || "").trim();
+          const token = String(q.get("token") || runtime.token || "").trim();
+          const want = parseInt(q.get("want") || "0", 10) || 0;
+          const proxy = String(q.get("proxy") ?? runtime.proxy ?? "").trim();
+          if (!backend || !token) throw new Error("缺少后端地址或分发令牌");
+          runtime.backend = backend; runtime.token = token; runtime.want = want; runtime.proxy = proxy;
+          saveState();
+          r = await pullAndRegister(backend, token, want);
+        } catch (e) {
+          r = { error: String(e?.message || e) };
+        }
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+        res.end(resultsHtml(r));
+      })();
+      return;
+    }
+    if (req.method === "GET" && u === "/reset") {
+      (async () => {
+        let n = 0;
+        try { n = await resetLocal(); } catch {}
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+        res.end(htmlDoc("重置本地持有", `<h1>已重置本地持有</h1><p class="ok">已移除 ${n} 个本地账号</p><p><a href="./">← 返回</a></p>`));
       })();
       return;
     }

@@ -6,62 +6,43 @@
     <title>CX 账号池</title>
     <style>
       :root {
-        --fg: #0f172a; --muted: #64748b; --bg: #f8fafc; --card: #ffffff;
-        --border: #e2e8f0; --accent: #4f74f5; --accent-fg: #fff; --input: #fff;
-        --ok: #16a34a; --err: #dc2626; --track: #e2e8f0; --radius: 12px;
+        --fg:#0f172a; --muted:#64748b; --bg:#f8fafc; --card:#fff; --border:#e2e8f0;
+        --accent:#4f74f5; --accent-fg:#fff; --input:#fff; --ok:#16a34a; --err:#dc2626; --radius:12px;
       }
       :root[data-theme="dark"] {
-        --fg: #e5e7eb; --muted: #94a3b8; --bg: #0f172a; --card: #1e293b;
-        --border: #334155; --accent: #5b82ff; --accent-fg: #fff; --input: #0f172a;
-        --ok: #34d399; --err: #f87171; --track: #334155;
+        --fg:#e5e7eb; --muted:#94a3b8; --bg:#0f172a; --card:#1e293b; --border:#334155;
+        --accent:#5b82ff; --accent-fg:#fff; --input:#0f172a; --ok:#34d399; --err:#f87171;
       }
       @media (prefers-color-scheme: dark) {
         :root:not([data-theme="light"]) {
-          --fg: #e5e7eb; --muted: #94a3b8; --bg: #0f172a; --card: #1e293b;
-          --border: #334155; --accent: #5b82ff; --accent-fg: #fff; --input: #0f172a;
-          --ok: #34d399; --err: #f87171; --track: #334155;
+          --fg:#e5e7eb; --muted:#94a3b8; --bg:#0f172a; --card:#1e293b; --border:#334155;
+          --accent:#5b82ff; --accent-fg:#fff; --input:#0f172a; --ok:#34d399; --err:#f87171;
         }
       }
-      * { box-sizing: border-box; }
-      html, body { margin: 0; background: var(--bg); color: var(--fg); }
-      body {
-        font-family: var(--magpie-font-sans, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif);
-        font-size: 14px; line-height: 1.5; padding: 22px;
-      }
-      .wrap { max-width: 680px; margin: 0 auto; }
-      .head { display: flex; align-items: center; gap: 14px; margin-bottom: 18px; }
-      .head h1 { font-size: 20px; margin: 0; }
-      .muted { color: var(--muted); margin: 2px 0 0; font-size: 13px; }
-      .logo { width: 42px; height: 42px; flex: 0 0 42px; display: grid; place-items: center; border-radius: 12px; background: var(--accent); color: var(--accent-fg); }
-      .logo svg { width: 22px; height: 22px; }
-      .theme { margin-left: auto; border: 1px solid var(--border); background: var(--card); color: var(--muted); border-radius: 9px; padding: 6px 10px; cursor: pointer; font: inherit; }
-      .card { border: 1px solid var(--border); border-radius: var(--radius); background: var(--card); padding: 18px; display: flex; flex-direction: column; gap: 14px; box-shadow: 0 1px 2px rgba(0,0,0,.04); }
-      .field { display: flex; flex-direction: column; gap: 6px; }
-      .field > span:first-child { font-weight: 600; font-size: 13px; }
-      input { width: 100%; padding: 9px 11px; border: 1px solid var(--border); border-radius: 9px; background: var(--input); color: var(--fg); font: inherit; outline: none; }
-      input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 25%, transparent); }
-      .hint { color: var(--muted); font-size: 12px; }
-      .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-      .actions { display: flex; align-items: center; gap: 12px; margin-top: 2px; }
-      button.primary { padding: 9px 16px; border: 0; border-radius: 9px; background: var(--accent); color: var(--accent-fg); font: inherit; font-weight: 600; cursor: pointer; }
-      button.primary:disabled { opacity: .55; cursor: default; }
-      .status { color: var(--muted); font-size: 13px; }
-      .status.ok { color: var(--ok); }
-      .status.err { color: var(--err); }
-      .result { margin-top: 18px; }
-      table { width: 100%; border-collapse: collapse; font-size: 13px; }
-      th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); }
-      th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: .03em; }
-      td.email { font-weight: 600; }
-      .bar { display: inline-flex; align-items: center; gap: 7px; }
-      .bar .track { width: 74px; height: 6px; border-radius: 999px; background: var(--track); overflow: hidden; }
-      .bar .fill { height: 100%; border-radius: 999px; }
-      .pill { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; background: color-mix(in srgb, var(--accent) 14%, transparent); }
-      .empty { color: var(--muted); font-size: 13px; padding: 14px 0; }
-      .heldbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: 14px 0; }
-      .ghost { padding: 8px 14px; border: 1px solid var(--border); border-radius: 9px; background: var(--card); color: var(--fg); font: inherit; cursor: pointer; }
-      .ghost:hover { border-color: var(--accent); }
-      .foot { margin-top: 18px; color: var(--muted); font-size: 12px; text-align: center; }
+      *{box-sizing:border-box}
+      html,body{margin:0;background:var(--bg);color:var(--fg)}
+      body{font-family:ui-sans-serif,system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;font-size:14px;line-height:1.5;padding:22px}
+      .wrap{max-width:680px;margin:0 auto}
+      .head{display:flex;align-items:center;gap:14px;margin-bottom:18px}
+      .head h1{font-size:20px;margin:0}
+      .muted{color:var(--muted);margin:2px 0 0;font-size:13px}
+      .logo{width:42px;height:42px;flex:0 0 42px;display:grid;place-items:center;border-radius:12px;background:var(--accent);color:var(--accent-fg)}
+      .logo svg{width:22px;height:22px}
+      .theme{margin-left:auto;border:1px solid var(--border);background:var(--card);color:var(--muted);border-radius:9px;padding:6px 10px;cursor:pointer;font:inherit}
+      .card{border:1px solid var(--border);border-radius:var(--radius);background:var(--card);padding:18px;display:flex;flex-direction:column;gap:14px;box-shadow:0 1px 2px rgba(0,0,0,.04)}
+      .field{display:flex;flex-direction:column;gap:6px}
+      .field>span:first-child{font-weight:600;font-size:13px}
+      input{width:100%;padding:9px 11px;border:1px solid var(--border);border-radius:9px;background:var(--input);color:var(--fg);font:inherit;outline:none}
+      input:focus{border-color:var(--accent);box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 25%,transparent)}
+      .hint{color:var(--muted);font-size:12px}
+      .row2{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+      .actions{display:flex;align-items:center;gap:12px;margin-top:2px;flex-wrap:wrap}
+      button.primary{padding:9px 16px;border:0;border-radius:9px;background:var(--accent);color:var(--accent-fg);font:inherit;font-weight:600;cursor:pointer}
+      button.ghost{padding:8px 14px;border:1px solid var(--border);border-radius:9px;background:var(--card);color:var(--fg);font:inherit;cursor:pointer}
+      .status{color:var(--muted);font-size:13px}
+      .status.ok{color:var(--ok)} .status.err{color:var(--err)}
+      .heldbar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:14px 0}
+      .foot{margin-top:18px;color:var(--muted);font-size:12px;text-align:center}
     </style>
   </head>
   <body>
@@ -75,107 +56,55 @@
         <button class="theme" id="theme" type="button">切换主题</button>
       </header>
 
-      <form id="form" class="card">
-        <label class="field"><span>后端地址</span><input id="backend" type="url" placeholder="http://127.0.0.1:8787" autocomplete="off" /></label>
-        <label class="field"><span>分发令牌</span><input id="token" type="text" placeholder="cx_..." autocomplete="off" /></label>
-        <label class="field"><span>默认代理（可选）</span><input id="proxy" type="text" placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:1080" autocomplete="off" /><span class="hint">账号自带代理时优先用账号的；此处用于插件访问 OpenAI 的默认出口（需 Bun，支持 http(s) 代理）。</span></label>
+      <form id="form" class="card" action="pull" method="get">
+        <label class="field"><span>后端地址</span><input id="backend" name="backend" type="url" placeholder="http://127.0.0.1:8787" autocomplete="off" /></label>
+        <label class="field"><span>分发令牌</span><input id="token" name="token" type="text" placeholder="cx_..." autocomplete="off" /></label>
+        <label class="field"><span>默认代理（可选）</span><input id="proxy" name="proxy" type="text" value="{{PROXY_ATTR}}" placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:1080" autocomplete="off" /><span class="hint">账号自带代理时优先用账号的；此处用于插件访问 OpenAI 的默认出口。</span></label>
         <div class="row2">
-          <label class="field"><span>拉取数量</span><input id="want" type="number" min="0" value="0" /></label>
-          <div class="field"><span>&nbsp;</span><span class="hint">0 = 按后台剩余容量（不超过令牌上限）</span></div>
+          <label class="field"><span>拉取数量</span><input id="want" name="want" type="number" min="0" value="0" /></label>
+          <div class="field"><span>&nbsp;</span><span class="hint">0 = 按后台剩余容量（不超过令牌上限）。点「拉取账号」后页面会跳转，几秒后显示结果。</span></div>
         </div>
         <div class="actions"><button class="primary" id="pull" type="submit">拉取账号</button><span id="status" class="status" role="status"></span></div>
       </form>
 
-      <div class="heldbar"><span id="held" class="status"></span><button type="button" id="reset" class="ghost">重置本地持有</button></div>
+      <div class="heldbar"><span id="held" class="status">本地已持有 {{HELD}} 个</span><button type="button" id="reset" class="ghost">重置本地持有</button></div>
 
-      <section id="result" class="result"></section>
-      <div class="foot">CX 账号池 · <span id="ver">v?</span> · 本地服务 <span id="svc"></span></div>
+      <div class="foot">CX 账号池 · v{{VERSION}} · 本地服务 <span id="svc"></span></div>
     </main>
 
     <script>
-      const $ = (s) => document.querySelector(s);
-      const $root = document.documentElement;
-      // theme: saved choice, else follow the system
-      try { const t = localStorage.getItem("cx-theme"); if (t) $root.setAttribute("data-theme", t); } catch {}
-      $("#theme").onclick = () => {
-        const cur = $root.getAttribute("data-theme") || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
-        const next = cur === "dark" ? "light" : "dark";
-        $root.setAttribute("data-theme", next);
-        try { localStorage.setItem("cx-theme", next); } catch {}
-      };
-
-      const backendEl = $("#backend"), tokenEl = $("#token"), wantEl = $("#want"), proxyEl = $("#proxy");
-      const btn = $("#pull"), statusEl = $("#status"), resultEl = $("#result");
-      try { $("#svc").textContent = location.origin; } catch {}
-
-      // remember inputs locally (best effort; a sandboxed frame may refuse)
-      try {
-        const saved = JSON.parse(localStorage.getItem("cx-form") || "{}");
-        if (saved.backend) backendEl.value = saved.backend;
-        if (saved.token) tokenEl.value = saved.token;
-        if (saved.want != null) wantEl.value = saved.want;
-        if (saved.proxy) proxyEl.value = saved.proxy;
-      } catch {}
-
-      const bar = (used) => {
-        const u = Math.max(0, Math.min(100, Number(used) || 0));
-        const c = u >= 90 ? "#ef4444" : u >= 60 ? "#f59e0b" : "#22c55e";
-        return `<span class="bar"><span class="track"><span class="fill" style="width:${u}%;background:${c}"></span></span><span>${u.toFixed(0)}%</span></span>`;
-      };
-      const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-      const setStatus = (t, k) => { statusEl.textContent = t; statusEl.className = "status" + (k ? " " + k : ""); };
-
-      async function refreshState() {
+      (function () {
+        var $ = function (s) { return document.querySelector(s); };
+        var root = document.documentElement;
+        try { var t = localStorage.getItem("cx-theme"); if (t) root.setAttribute("data-theme", t); } catch (e) {}
+        $("#theme").onclick = function () {
+          var cur = root.getAttribute("data-theme") || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+          var next = cur === "dark" ? "light" : "dark";
+          root.setAttribute("data-theme", next);
+          try { localStorage.setItem("cx-theme", next); } catch (e) {}
+        };
+        var be = $("#backend"), te = $("#token"), we = $("#want"), pe = $("#proxy"), st = $("#status");
         try {
-          const r = await fetch("state");
-          const j = await r.json();
-          const over = j.max != null && j.local > j.max;
-          const parts = [`本地已持有 ${j.local} 个`];
-          if (j.max != null) parts.push(`上限 ${j.max}`);
-          if (over) parts.push("（已超过上限，请点『重置本地持有』或调大令牌上限）");
-          if (j.accounts && j.accounts.length) parts.push("：" + j.accounts.join("、"));
-          const el = $("#held");
-          if (el) { el.textContent = parts.join(" "); el.className = "status" + (over ? " err" : ""); }
-          // Live version of the serving plugin host: an old host (still
-          // holding the port after an update) reports none.
-          const verEl = $("#ver");
-          if (verEl) verEl.textContent = j.version ? "v" + j.version : "旧版服务（请重启 magpie）";
+          var s = JSON.parse(localStorage.getItem("cx-form") || "{}");
+          if (s.backend) be.value = s.backend;
+          if (s.token) te.value = s.token;
+          if (s.want != null) we.value = s.want;
+          if (s.proxy && !pe.value) pe.value = s.proxy;
         } catch (e) {}
-      }
-      $("#reset").onclick = async () => {
-        if (!confirm("将从 magpie 移除本插件登记的账号并在后台释放，确定？")) return;
-        try { const r = await fetch("reset", { method: "POST" }); const j = await r.json(); setStatus(`已重置，移除 ${j.removed ?? 0} 个本地账号`, "ok"); refreshState(); }
-        catch (e) { setStatus("重置失败：" + (e && e.message ? e.message : e), "err"); }
-      };
-      refreshState();
-
-      function render(rows) {
-        if (!rows.length) { resultEl.innerHTML = '<p class="empty">没有拉到新账号（可能已达令牌上限或账号都在使用中）。</p>'; return; }
-        resultEl.innerHTML = `<table><thead><tr><th>邮箱</th><th>套餐</th><th>5H 额度</th><th>7D 额度</th></tr></thead><tbody>` +
-          rows.map((a) => `<tr><td class="email">${esc(a.email)}</td><td>${a.plan ? `<span class="pill">${esc(a.plan)}</span>` : "—"}</td><td>${bar(a.quota_5h)}</td><td>${bar(a.quota_7d)}</td></tr>`).join("") +
-          `</tbody></table>`;
-      }
-
-      $("#form").addEventListener("submit", async (e) => {
-        e.preventDefault();
-        const backend = backendEl.value.trim(), token = tokenEl.value.trim(), want = parseInt(wantEl.value, 10) || 0;
-        const proxy = proxyEl ? proxyEl.value.trim() : "";
-        if (!backend || !token) { setStatus("请填写后端地址和分发令牌", "err"); return; }
-        try { localStorage.setItem("cx-form", JSON.stringify({ backend, token, want, proxy })); } catch {}
-        btn.disabled = true; setStatus("拉取中…", ""); resultEl.innerHTML = "";
-        try {
-          // served by the plugin's own service, so this is same-origin (relative)
-          const res = await fetch("pull", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ backend, token, want, proxy }) });
-          const j = await res.json().catch(() => ({}));
-          if (!res.ok) throw new Error(j.error || "HTTP " + res.status);
-          if (j.capped && (j.count || 0) === 0) setStatus(`已达本地上限：${j.local ?? "?"} / ${j.max ?? "?"}，无法继续拉取`, "err");
-          else setStatus(`已拉取 ${j.count} 个账号（本地 ${j.local}/${j.max}）`, "ok");
-          render(j.accounts || []);
-        } catch (err) {
-          const base = (() => { try { return location.origin; } catch { return "?"; } })();
-          setStatus("拉取失败：" + (err && err.message ? err.message : err) + "（服务地址 " + base + "，若为 null 说明未从本地服务加载，请在 magpie 更新插件到 ≥0.2.4 并重启）", "err");
-        } finally { btn.disabled = false; try { refreshState(); } catch (e) {} }
-      });
+        try { $("#svc").textContent = location.origin; } catch (e) {}
+        $("#form").addEventListener("submit", function (e) {
+          e.preventDefault();
+          var backend = be.value.trim(), token = te.value.trim(), want = parseInt(we.value, 10) || 0, proxy = pe.value.trim();
+          if (!backend || !token) { st.textContent = "请填写后端地址和分发令牌"; st.className = "status err"; return; }
+          try { localStorage.setItem("cx-form", JSON.stringify({ backend: backend, token: token, want: want, proxy: proxy })); } catch (e) {}
+          st.textContent = "拉取中…"; st.className = "status";
+          var qs = new URLSearchParams({ backend: backend, token: token, want: String(want), proxy: proxy }).toString();
+          location.href = "pull?" + qs;
+        });
+        $("#reset").onclick = function () {
+          if (confirm("将从 magpie 移除本插件登记的账号并在后台释放，确定？")) location.href = "reset";
+        };
+      })();
     </script>
   </body>
 </html>
