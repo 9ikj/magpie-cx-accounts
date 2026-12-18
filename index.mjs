@@ -517,16 +517,22 @@ export const CxAccountsPlugin = async ({ client, magpie, directory }, pluginOpti
   // backend) and clear the ledger. Lets the operator reset a stale/over-limit
   // local count in one click.
   async function resetLocal() {
-    let removed = 0;
-    for (const e of ledger.accounts.slice()) {
-      try { if (client?.auth?.remove) await client.auth.remove({ path: { id: e.key } }); } catch {}
-      await backendRelease(e.email);
-      removed++;
-    }
-    ledger.accounts = [];
-    runtime.paused = true; // keep it empty after a reset until the user re-enables auto-pull
+    // Stop new auto-pulls immediately, then take the same lock as pulls so any
+    // in-flight sync/pull finishes BEFORE we clear — otherwise it could
+    // re-register an account right after the clear and leave "1" behind.
+    runtime.paused = true;
     saveState();
-    return removed;
+    return withLock(async () => {
+      let removed = 0;
+      for (const e of ledger.accounts.slice()) {
+        try { if (client?.auth?.remove) await client.auth.remove({ path: { id: e.key } }); } catch {}
+        await backendRelease(e.email);
+        removed++;
+      }
+      ledger.accounts = [];
+      saveState();
+      return removed;
+    });
   }
 
   // ---- local page service (magpie.page.service) ----
